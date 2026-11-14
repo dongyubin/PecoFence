@@ -1007,6 +1007,8 @@ impl App {
                                 && let Some(app) = guard.as_mut()
                             {
                                 app.toggle_peek();
+                                // Match double-Ctrl: show and focus search immediately.
+                                app.peek_search_type("");
                             }
                             Some(0)
                         }
