@@ -336,6 +336,19 @@ pub(super) fn patch_settings_path(
             "expected": { "min": ICON_SIZE_MIN, "max": ICON_SIZE_MAX, "step": ICON_SIZE_STEP }
         })));
     }
+    // The idle opacity too: loading takes the nearest value in range.
+    if let Some(opacity) = root.get("idleOpacity").and_then(Value::as_f64)
+        && opacity as f32 != current.idle_opacity
+        && !(pecofence_core::model::IDLE_OPACITY_MIN..=1.0).contains(&(opacity as f32))
+    {
+        let min = pecofence_core::model::IDLE_OPACITY_MIN;
+        return Err(IpcError::new(
+            ErrorCode::ValidationFailed,
+            format!("idleOpacity {opacity} is not between {min} and 1"),
+        )
+        .hint("1 = fences never fade; 0.45 = a fence nobody uses fades to 45 %")
+        .details(json!({ "expected": { "min": min, "max": 1 } })));
+    }
     let mut settings: Settings = serde_json::from_value(root).map_err(|e| {
         IpcError::new(
             ErrorCode::ValidationFailed,
@@ -1262,6 +1275,7 @@ impl App {
                 // Scripts of an imported configuration that the snapshot brought back wait
                 // for the 小工具 switch, as after the import.
                 let held = self.hold_switch_for_held_scripts("snapshot restored by the CLI");
+                self.migrate_after_restore(target);
                 self.schedule_save();
                 self.push_settings_state();
                 let mut extra = json!({ "restored": target });
@@ -2101,7 +2115,9 @@ impl App {
                     return Err(IpcError::usage("a script fence needs --script <file>")
                         .hint("pecofence-cli fence create --script C:\\path\\weather.ps1"));
                 };
-                if !std::path::Path::new(path).is_file() {
+                // `plugin:<id>`: an installed plugin's fence.
+                let plugin = super::plugins::plugin_id(path).and_then(|id| self.plugin(id));
+                if plugin.is_none() && !std::path::Path::new(path).is_file() {
                     return Err(IpcError::new(
                         ErrorCode::InvalidValue,
                         format!("no such script: {path}"),
@@ -2746,6 +2762,8 @@ impl App {
                 f.title
             )));
         };
+        // Measured at the fence's own size, never at a zoom's (`fence_window/zoom.rs`).
+        w.end_zoom();
         let report = w
             .fit_report()
             .ok_or_else(|| IpcError::internal("the fence window has no view"))?;

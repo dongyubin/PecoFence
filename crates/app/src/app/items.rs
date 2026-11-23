@@ -2,6 +2,47 @@
 //! routing of newly created desktop items, item view builder.
 
 use super::*;
+use pecofence_platform::dragdrop;
+
+const VK_V: u32 = 0x56;
+
+thread_local! {
+    /// Ctrl+V is registered on the control window for the desktop (`App::follow_desktop_paste`).
+    static DESKTOP_PASTE_KEY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The desktop's Ctrl+V was pressed with something else in front, or while the App was busy:
+/// the shortcut is dropped and the key goes on to the window in front (the user still holds
+/// Ctrl, so it gets its Ctrl+V).
+pub(super) fn pass_on_desktop_paste(control: HWND, why: &'static str) {
+    if DESKTOP_PASTE_KEY.replace(false) {
+        hotkey::unregister(control, HOTKEY_DESKTOP_PASTE);
+    }
+    tracing::info!(why, "Ctrl+V passed on to the window in front");
+    window::send_key(VK_V);
+}
+
+/// A paste through the shell, ready to run (`App::paste_shell_items`).
+pub(super) struct ShellPaste {
+    fence: FenceId,
+    dest: PathBuf,
+    /// The folder's entries before the paste.
+    before: HashSet<PathBuf>,
+    /// The names the source describes (`FileGroupDescriptorW`).
+    names: Vec<String>,
+    /// The routes made for them before the paste.
+    routed: Vec<PathBuf>,
+    on_desktop: bool,
+}
+
+/// Runs `job`'s paste: the shell's modal progress and name-conflict dialogs run here, so the
+/// caller holds no App borrow.
+pub(super) fn run_shell_paste(job: &ShellPaste) -> dragdrop::DropEffect {
+    clipboard::paste_shell_items(&job.dest).unwrap_or_else(|error| {
+        tracing::warn!(%error, folder = %job.dest.display(), "paste through the shell failed");
+        dragdrop::DropEffect::None
+    })
+}
 
 /// Why [`App::rename_item_to`] declined.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,7 +54,8 @@ pub(super) enum RenameError {
     /// Another entry of that name is already in the folder.
     Exists,
     /// Access denied (message): the folder needs administrator rights (the Public Desktop),
-    /// or a file inside the folder being renamed is open.
+    /// a file inside the folder being renamed is open, or another program has the file open
+    /// (feedback #207). The shell's rename takes it over with Explorer's own dialogs.
     Denied(String),
     /// The filesystem refused (message).
     Io(String),
@@ -21,6 +63,12 @@ pub(super) enum RenameError {
 
 fn rename_error(e: std::io::Error) -> RenameError {
     tracing::warn!(error = %e, "rename failed");
+    // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION: another program has the file open. A notice
+    // said "(os error 32)"; Explorer names the program and offers to try again.
+    if matches!(e.raw_os_error(), Some(32 | 33)) {
+        tracing::info!("rename: the file is in use; the shell's rename shows Explorer's dialog");
+        return RenameError::Denied(e.to_string());
+    }
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => RenameError::Denied(e.to_string()),
         std::io::ErrorKind::AlreadyExists => RenameError::Exists,
@@ -225,6 +273,118 @@ impl App {
         }
     }
 
+    /// Feedback #207: what the desktop's menu (新建, 粘贴) makes after a right-click on the empty
+    /// desktop of a monitor that 「桌面」 does not stand on stays on that monitor, as on a
+    /// Windows desktop: it goes into the plain fence nearest the click there, after its other
+    /// icons. Only files no rule took (the rules come first), within [`super::fences::MENU_PLACE_FOR`]
+    /// of the click; with no fence there that can take them they stay in 「桌面」. One new empty
+    /// file or folder (what 新建 makes) gets its name box, as Windows starts renaming it.
+    pub(super) fn route_to_menu_monitor(&mut self, added: &[PathBuf]) {
+        let Some((at, pt)) = self.desktop_menu_at else {
+            return;
+        };
+        let Some(inbox) = self.state.inbox_id() else {
+            return;
+        };
+        let new: Vec<ItemId> = added
+            .iter()
+            .filter_map(|p| self.state.item_id_for_path(p))
+            .filter(|id| {
+                self.state.fence(inbox).is_some_and(|f| {
+                    f.items.iter().any(|r| {
+                        r.item_id == *id && r.assigned_by == pecofence_core::AssignedBy::Migration
+                    })
+                })
+            })
+            .collect();
+        let Some(wa) = self.work_area_at(pt.x, pt.y) else {
+            return;
+        };
+        let on_wa = |r: RECT| {
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            x >= wa.left && x < wa.right && y >= wa.top && y < wa.bottom
+        };
+        // Where 「桌面」 stands: its window, or the place it is saved at while it has none (hidden
+        // while empty), so the files of a one-monitor desktop still go to it.
+        let inbox_host = self.state.host_of(inbox);
+        let inbox_rect = match self.fences.get(&inbox_host) {
+            Some(w) => Some(w.rect()),
+            None => self.state.fence(inbox_host).map(|f| {
+                let px = self.state.fence_px_rect(f);
+                RECT {
+                    left: px.left,
+                    top: px.top,
+                    right: px.right,
+                    bottom: px.bottom,
+                }
+            }),
+        };
+        if new.is_empty()
+            || inbox_rect.is_some_and(on_wa)
+            || at.elapsed() >= super::fences::MENU_PLACE_FOR
+        {
+            return;
+        }
+        // Plain fences that show their items on that monitor now: not a folder, smart or tool
+        // fence, not one with a folder opened inside, not 「桌面」; not locked (a lock is its
+        // window's, the host's), hidden or on another virtual desktop. A tab host takes them
+        // into the tab on screen.
+        let gap = |r: RECT| {
+            let dx = (r.left - pt.x).max(pt.x - r.right).max(0) as f64;
+            let dy = (r.top - pt.y).max(pt.y - r.bottom).max(0) as f64;
+            dx.hypot(dy)
+        };
+        let pick = self
+            .fences
+            .iter()
+            .filter(|(host, w)| {
+                self.on_current_desktop(**host)
+                    && pecofence_platform::desktop::is_visible(w.hwnd())
+                    && on_wa(w.rect())
+                    && self.state.fence(**host).is_some_and(|f| !f.locked)
+            })
+            .map(|(host, w)| (*host, self.state.active_tab_of(*host), w.rect()))
+            .filter(|(_, id, _)| {
+                self.state.portal_path(*id).is_none()
+                    && self
+                        .state
+                        .fence(*id)
+                        .is_some_and(|f| f.kind == FenceKind::Virtual && f.holds_items())
+            })
+            .map(|(host, id, r)| (gap(r), host, id))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        // The click is used up by these icons, as 「桌面」's own (#238).
+        self.desktop_menu_at = None;
+        let Some((distance, host, fence)) = pick else {
+            tracing::info!(click = ?pt, monitor = ?wa, items = new.len(), "desktop menu on a monitor without 「桌面」: no fence there takes new items, 「桌面」 keeps them");
+            return;
+        };
+        let rolled = self.fences.get(&host).is_some_and(|w| w.is_rolled());
+        tracing::info!(click = ?pt, monitor = ?wa, %fence, distance = distance.round(), rolled, items = new.len(), "desktop menu on a monitor without 「桌面」: new items go to the fence nearest the click");
+        // A rolled fence opens, as a click on it would, so the new icon and its name box show.
+        if rolled {
+            self.set_roll(host, false);
+        }
+        let moved = self.move_items_placed(&new, fence, None);
+        // What 新建 makes is empty; an empty file pasted with the menu gets the box too (accepted).
+        let fresh = |id: &ItemId| {
+            self.state
+                .item(*id)
+                .and_then(|it| it.path().map(PathBuf::from))
+                .is_some_and(|p| {
+                    std::fs::read_dir(&p).map_or_else(
+                        |_| std::fs::metadata(&p).is_ok_and(|m| m.len() == 0),
+                        |mut d| d.next().is_none(),
+                    )
+                })
+        };
+        if moved > 0 && new.len() == 1 && fresh(&new[0]) {
+            self.refresh_fence(fence);
+            self.begin_item_rename(fence, new[0]);
+        }
+        self.schedule_save();
+    }
+
     /// Moves portal items out to the real desktop and routes them into `to` once they appear.
     pub(super) fn move_portal_items_to_desktop(
         &mut self,
@@ -381,7 +541,7 @@ impl App {
             Some(crate::rename::RenameTarget::Fence(fence)) => {
                 (None, self.window_for(fence).map(|w| w.hwnd()))
             }
-            None => (None, None),
+            Some(crate::rename::RenameTarget::PluginLine(..)) | None => (None, None),
         };
         for w in self.fences.values() {
             if keep_item.is_none() || w.renaming_item() != keep_item {
@@ -439,8 +599,8 @@ impl App {
             }
             Err(RenameError::Unsupported) => None,
             Err(RenameError::Denied(e)) => match old {
-                // Explorer asks for administrator permission here; the shell's own rename
-                // does the same.
+                // Explorer asks for administrator permission here, or says which program has
+                // the file open with 重试; the shell's own rename does the same.
                 Some(old) => {
                     let owner = self
                         .state
@@ -764,6 +924,7 @@ impl App {
             return;
         }
         let Some((paths, cut)) = clipboard::file_list() else {
+            self.paste_shell_items(fence);
             return;
         };
         let dest = self.state.portal_path(fence).or_else(shell::user_desktop);
@@ -841,6 +1002,175 @@ impl App {
                 self.finish_cut_paste();
             }
         }
+    }
+
+    /// Ctrl+V on Explorer's desktop itself (after a click on an empty spot of it, or Win+D):
+    /// Windows' desktop pastes nothing while its icons are hidden, and the keys go to it, not
+    /// to a fence. So while it is in front and PecoFence hides its icons, Ctrl+V is registered
+    /// for the desktop (`on_desktop_paste_key` decides at each press by the window in front
+    /// then: our own windows bring no foreground event). Runs when another program's window
+    /// comes to the front, at the start, and when the icons are hidden or shown.
+    pub(super) fn follow_desktop_paste(&mut self, foreground: HWND) {
+        let want = self.desktop_in_front(foreground)
+            && self.state.inbox_id().is_some()
+            && self.state.config.settings.hide_real_icons
+            && !self.no_hide_icons
+            && !self.windows_desktop;
+        if want == DESKTOP_PASTE_KEY.get() {
+            return;
+        }
+        if want {
+            let ok = hotkey::register(
+                self.control.hwnd(),
+                HOTKEY_DESKTOP_PASTE,
+                hotkey::mods::CONTROL | hotkey::mods::NOREPEAT,
+                VK_V,
+            );
+            if !ok {
+                tracing::info!("Ctrl+V on the desktop: taken by another program, left to it");
+                return;
+            }
+        } else {
+            hotkey::unregister(self.control.hwnd(), HOTKEY_DESKTOP_PASTE);
+        }
+        DESKTOP_PASTE_KEY.set(want);
+        tracing::debug!(on = want, "Ctrl+V on the desktop pastes into 「桌面」");
+    }
+
+    /// Is `front` Explorer's desktop window (Progman, a WorkerW, the view in them)?
+    fn desktop_in_front(&self, front: HWND) -> bool {
+        self.anchor
+            .try_borrow()
+            .is_ok_and(|a| a.as_ref().is_some_and(|a| a.is_desktop_window(front)))
+    }
+
+    /// `HOTKEY_DESKTOP_PASTE` was pressed: decided by the window in front now. Explorer's
+    /// desktop with its icons hidden: a paste into 「桌面」 is queued (it runs once this
+    /// message is done). Anything else in front (a fence, its name box, the settings, another
+    /// program): false, and the caller hands the key back (`pass_on_desktop_paste`).
+    pub(super) fn on_desktop_paste_key(&mut self) -> bool {
+        let front = desktop::foreground_window();
+        let on_desktop = self.desktop_in_front(front);
+        let hidden = pecofence_platform::shell_icons::desktop_icons_hidden();
+        let inbox = self.state.inbox_id();
+        tracing::info!(
+            on_desktop,
+            icons_hidden = hidden,
+            inbox = inbox.is_some(),
+            front = %desktop::class_name(desktop::root_ancestor(front)),
+            "Ctrl+V while the desktop's shortcut is registered"
+        );
+        match inbox.filter(|_| on_desktop && hidden) {
+            Some(inbox) => {
+                self.queue.push(Command::Paste { fence: inbox });
+                true
+            }
+            None => {
+                self.follow_desktop_paste(front);
+                false
+            }
+        }
+    }
+
+    /// Pastes what only the shell can write out: files copied inside a .zip, an Outlook
+    /// attachment, a phone's photos (the clipboard has their contents or their shell items, no
+    /// file paths, `clipboard::shell_items`). The clipboard's data object goes to the
+    /// destination folder's own drop target, as Explorer's 粘贴 does: the shell writes the files
+    /// and asks about names that are taken. That runs a modal loop, so the paste only gets ready
+    /// here and the control window runs it once the App is free (`take_shell_paste`,
+    /// `finish_shell_paste`). What lands on the desktop for a virtual fence goes into that fence
+    /// and is selected, as any pasted file.
+    fn paste_shell_items(&mut self, fence: FenceId) {
+        let Some((data, cut)) = clipboard::shell_items() else {
+            tracing::info!(%fence, clipboard = %clipboard::describe(), "nothing to paste: no files on the clipboard");
+            return;
+        };
+        let names = dragdrop::file_group_descriptor_names(&data);
+        drop(data);
+        let portal = self.state.portal_path(fence);
+        let on_desktop = portal.is_none();
+        let Some(dest) = portal.or_else(shell::user_desktop) else {
+            return;
+        };
+        let before = dir_entries(&dest);
+        // The files the source describes are routed into the fence before they appear, so the
+        // rules never file them elsewhere first (a phone's files describe no names: those are
+        // routed when the paste is over).
+        let expected = crate::fence_window::shell_drop_landed(&dest, &before, &before, &names);
+        if on_desktop {
+            for path in &expected {
+                self.pending_routes.push(PendingRoute {
+                    fence,
+                    path: path.clone(),
+                    since: Instant::now(),
+                    rename: false,
+                });
+            }
+        }
+        self.pasted = Some(self.paste_started(fence, expected.clone()));
+        tracing::info!(%fence, cut, described = names.len(), folder = %dest.display(), "paste through the shell queued: items without file paths (a .zip's files, an attachment)");
+        self.shell_paste = Some(ShellPaste {
+            fence,
+            dest,
+            before,
+            names,
+            routed: if on_desktop { expected } else { Vec::new() },
+            on_desktop,
+        });
+        window::post_message(self.control.hwnd(), WM_APP_COMMAND, 0, 0);
+    }
+
+    /// The paste `paste_shell_items` got ready, for the control window to run with no App
+    /// borrow (`run_shell_paste`).
+    pub(super) fn take_shell_paste(&mut self) -> Option<ShellPaste> {
+        self.shell_paste.take()
+    }
+
+    /// The shell's part of a paste is over: what landed goes into the fence and is selected.
+    /// Whether Windows' undo list holds such a paste is not known, so Ctrl+Z stops at it and
+    /// says so, rather than undo an older step the user did not mean (an older paste).
+    pub(super) fn finish_shell_paste(&mut self, job: ShellPaste, effect: dragdrop::DropEffect) {
+        let ShellPaste {
+            fence,
+            dest,
+            before,
+            names,
+            routed,
+            on_desktop,
+        } = job;
+        let landed =
+            crate::fence_window::shell_drop_landed(&dest, &before, &dir_entries(&dest), &names);
+        tracing::info!(
+            %fence,
+            ?effect,
+            described = names.len(),
+            landed = landed.len(),
+            folder = %dest.display(),
+            "pasted through the shell"
+        );
+        // A move the source finishes later (a file cut inside a .zip) reports no effect: what
+        // arrived decides. Nothing yet: the routes stay for files still to come, and expire.
+        let arrived = landed.iter().any(|p| p.exists());
+        if effect == dragdrop::DropEffect::None && !arrived {
+            return;
+        }
+        self.pending_routes.retain(|r| !routed.contains(&r.path));
+        self.note_fileop_for_undo(SHELL_PASTE_STEP, false);
+        if let Some(p) = self.pasted.as_mut().filter(|p| p.fence == fence) {
+            // The shell's dialogs may have waited for the user: the files count as just pasted.
+            p.since = Instant::now();
+            for path in &landed {
+                if !p.paths.contains(path) {
+                    p.paths.push(path.clone());
+                }
+            }
+        }
+        self.shell_drop_landed(
+            fence,
+            if on_desktop { landed } else { Vec::new() },
+            on_desktop,
+        );
+        self.select_pasted();
     }
 
     /// Copies that pastes still running have made so far go into the fence pasted into: a
@@ -1033,6 +1363,22 @@ impl App {
             }
             self.note_opened(item);
             return;
+        }
+        // GitHub #244: the Store edition installed on another drive does not see that drive's
+        // `\Users\<name>\AppData`, so a shortcut to a program there would only bring up Windows'
+        // "the item has been changed or moved" box. A process outside the package opens it.
+        if let Some(target) = hidden_from_package(&path) {
+            let outcome = shell::shell_execute_outside(&path);
+            tracing::info!(
+                place = shell::path_place(&target),
+                started = outcome.is_ok(),
+                error = outcome.as_ref().err().map(|e| e.to_string()),
+                "launch: the shortcut's program is hidden from the Store edition here; opened through rundll32"
+            );
+            if outcome.is_ok() {
+                self.note_opened(item);
+                return;
+            }
         }
         let _loads = pecofence_platform::shell_menu::LoadWatch::new("Launch");
         match shell::shell_execute(&path, None, None) {
@@ -1228,6 +1574,22 @@ pub(super) fn pasted_duplicates(
         .collect();
     copies.sort();
     copies
+}
+
+/// For the Store edition: the program of the `.lnk` at `path` when it lies where the package
+/// sees its own data instead of the real folders and this process therefore cannot see it
+/// (`shell::under_package_view_of_appdata`, GitHub #244). Cheap for other files: the shortcut
+/// is read only in the Store edition, the disk only for such a target.
+fn hidden_from_package(path: &Path) -> Option<PathBuf> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        || !pecofence_platform::process::is_packaged()
+    {
+        return None;
+    }
+    shell::shortcut_target_expanded(path)
+        .filter(|t| shell::under_package_view_of_appdata(t) && !t.exists())
 }
 
 /// The folder that double-clicking the item at `path` opens: the item itself, or the folder a

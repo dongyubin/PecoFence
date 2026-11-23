@@ -31,8 +31,21 @@ mod bindings;
     unused_imports
 )]
 mod store_bindings;
+// Windows.Media.Control, kept apart from `bindings` (tools/bindgen/media.txt).
+#[allow(
+    non_snake_case,
+    non_upper_case_globals,
+    non_camel_case_types,
+    clippy::upper_case_acronyms,
+    clippy::missing_transmute_annotations,
+    clippy::useless_transmute,
+    dead_code,
+    unused_imports
+)]
+mod media_bindings;
 
 pub mod autostart;
+pub mod busy;
 pub mod clipboard;
 pub mod colordialog;
 pub mod com;
@@ -41,13 +54,17 @@ pub mod d2d;
 pub mod desktop;
 pub mod dialogs;
 pub mod dispatcher;
+pub mod dopus;
+pub mod dpapi;
 pub mod dragdrop;
 pub mod dwm;
 pub mod edit;
 pub mod everything;
 pub mod filedialog;
 pub mod fileinfo;
+pub mod focus;
 pub mod fonts;
+pub mod fpu;
 pub mod frameclock;
 pub mod hangwatch;
 pub mod hotkey;
@@ -57,6 +74,7 @@ pub mod job;
 pub mod layered;
 pub mod live_wallpaper;
 pub mod locale;
+pub mod media;
 pub mod memstats;
 pub mod monitors;
 pub mod msg;
@@ -71,6 +89,7 @@ pub mod shell_icons;
 pub mod shell_menu;
 pub mod shell_notify;
 pub mod store;
+pub mod sysinfo;
 pub mod sysparams;
 pub mod theme;
 pub mod tooltip;

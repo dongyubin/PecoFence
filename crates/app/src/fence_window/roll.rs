@@ -155,6 +155,61 @@ pub(super) fn show_shadow(shadow: HWND, fence: HWND) {
 }
 
 impl FenceViewState {
+    /// Update only compositor opacity and the cached shadow, never rasterize icons per frame.
+    pub(super) fn sync_idle_fade(&mut self, now: Instant) -> bool {
+        // Off (the default) and at full strength: nothing to work out, per frame or per draw.
+        if self.behavior.idle_opacity.get() >= 1.0
+            && self.idle_opacity_applied == 1.0
+            && self.idle_fade.target() == 1.0
+        {
+            return false;
+        }
+        let engaged = self.mouse_inside
+            || (self.win_active && self.focus_visible)
+            || self.drag.is_some()
+            || self.remote_drag.is_some()
+            || self.tab_drag.is_some()
+            || self.col_drag.is_some()
+            || self.scrollbar_pressed()
+            || self.ole_drag
+            || self.marquee.is_some()
+            || self.title_renaming
+            || self.renaming.is_some()
+            // A note's editor and the filter box are windows of their own over the fence: they
+            // do not fade, so the fence under them must not either.
+            || crate::note_edit::open_for() == Some(self.active)
+            || crate::filter_box::active_fence() == Some(self.active)
+            || self.merge_hint
+            || self.drop_hover
+            || self.drop_item.is_some()
+            || self.drop_insert.is_some()
+            || self.drop_tab.is_some()
+            || self.behavior.floating.get()
+            || self.menu_open;
+        let target = if self.bare() || engaged {
+            1.0
+        } else {
+            self.behavior.idle_opacity.get()
+        };
+        if !self.motion.enabled() {
+            self.idle_fade = Tween::at(target, now);
+        } else if self.idle_fade.target() != target {
+            self.idle_fade
+                .retarget(target, motion::FAST, Curve::Linear, now);
+        }
+        let opacity = self.idle_fade.value_at(now);
+        if opacity != self.idle_opacity_applied {
+            self.idle_layer.set_opacity(opacity);
+            self.idle_opacity_applied = opacity;
+            self.apply_shadow_alpha(now);
+        }
+        let busy = !self.idle_fade.is_done(now);
+        if busy {
+            self.frames.request();
+        }
+        busy
+    }
+
     pub(super) fn update_shadow(&mut self) {
         if pecofence_core::brand::var_os("PECOFENCE_NO_SHADOW").is_some() {
             self.shadow.hide();
@@ -200,11 +255,14 @@ impl FenceViewState {
         self.shadow_timer = false;
         let r = self.plate_rect();
         let resized = self.shadow.body_size() != Some((r.right - r.left, r.bottom - r.top));
-        // A roll or an auto-height settle brings a new bitmap with every frame: they go
-        // through one DIB section, tall enough for the taller end of the animation.
-        let tallest = self.height_animating().then(|| {
+        // A roll, an auto-height settle or the glide of a title row that shows on hover brings
+        // a new bitmap with every frame: they go through one DIB section, tall enough for the
+        // taller end of the animation (the glide's: the plate with the whole title row).
+        let gliding = !self.title_reveal.is_done(Instant::now());
+        let tallest = (self.height_animating() || gliding).then(|| {
             let h = r.bottom - r.top;
-            h.max(
+            let whole = if gliding { h + self.plate_inset_px } else { h };
+            whole.max(
                 self.height_target_px()
                     .map_or(h, |t| t - self.plate_inset_px + self.square_top_px()),
             )
@@ -247,12 +305,20 @@ impl FenceViewState {
             self.plate_alpha = alpha;
             self.apply_shadow_alpha(Instant::now());
         }
+        // The glide is over: the shadow's bitmaps no longer share a kept section. Its last
+        // frames often move the plate by no pixel, so no shadow update came after it, and the
+        // section stayed with the fence until its next resize.
+        if !self.height_animating() && self.title_reveal.is_done(Instant::now()) {
+            self.shadow.keep_upload(None);
+        }
     }
 
     /// The shadow's constant alpha: the whole-window fade times the plate's own alpha, so a
     /// fully transparent fence casts no shadow until its plate shows.
     pub(super) fn apply_shadow_alpha(&mut self, now: Instant) {
-        let a = self.shadow_alpha.value_at(now).clamp(0.0, 1.0) * self.plate_alpha;
+        let a = self.shadow_alpha.value_at(now).clamp(0.0, 1.0)
+            * self.plate_alpha
+            * self.idle_fade.value_at(now);
         self.shadow.set_alpha((a * 255.0).round() as u8);
     }
 
@@ -268,7 +334,7 @@ impl FenceViewState {
         if !(self.roll_target() || self.peeking) {
             return (0, 0);
         }
-        let right = if self.column_collapsed {
+        let right = if self.narrowed() {
             (rest.left + self.expanded_w_px - rest.right).max(0)
         } else {
             0
@@ -303,6 +369,7 @@ impl FenceViewState {
         window::kill_timer(self.hwnd, TIMER_VISIBILITY_FINISH);
         self.vis_deadline = None;
         self.peek_faded = false;
+        self.covered_faded = false;
         if !self.motion.enabled() {
             self.vis_fade = None;
             self.reset_root();
@@ -377,6 +444,7 @@ impl FenceViewState {
         window::kill_timer(self.hwnd, TIMER_VISIBILITY_FINISH);
         self.vis_deadline = None;
         self.peek_faded = false;
+        self.covered_faded = false;
         self.hide_tip();
         // A retired window must always end in `FadeOutDone`, whoever hides it (quick hide,
         // Peek) while its exit fade is still running.
@@ -431,9 +499,11 @@ impl FenceViewState {
         self.peek_faded = false;
         let _ = self.motion.stop(&self.root, Prop::Opacity);
         let _ = self.motion.stop(&self.root, Prop::Scale);
-        self.root.set_opacity(1.0);
+        // Still under a fence opened on top of it (`set_covered`): it stays faded out.
+        let opacity = if self.covered_faded { 0.0 } else { 1.0 };
+        self.root.set_opacity(opacity);
         self.motion.set_scale(&self.root, 1.0);
-        self.shadow_alpha = Tween::at(1.0, Instant::now());
+        self.shadow_alpha = Tween::at(opacity, Instant::now());
         self.shadow_fading = false;
         self.apply_shadow_alpha(Instant::now());
     }
@@ -530,6 +600,36 @@ impl FenceViewState {
         true
     }
 
+    /// Under a fence opened on top of it, whose glass showed its title row through (it read as
+    /// that fence stuck behind it): it fades out with the Peek's fade while covered and back
+    /// when uncovered. A show / hide fade or the Peek that owns the root is left alone.
+    pub(super) fn set_covered(&mut self, covered: bool) {
+        if covered == self.covered_faded
+            || self.vis_fade.is_some()
+            || self.peek_faded
+            || (covered && (self.retired || !desktop::is_visible(self.hwnd)))
+        {
+            return;
+        }
+        self.covered_faded = covered;
+        let to = if covered { 0.0 } else { 1.0 };
+        tracing::debug!(title = %self.title, covered, "fence under one opened on top: fading");
+        let now = Instant::now();
+        if self.motion.enabled() {
+            let _ = self
+                .motion
+                .fade_to(&self.root, to, motion::FASTER, Curve::Linear);
+            self.shadow_alpha
+                .retarget(to, motion::FASTER, Curve::Linear, now);
+            self.shadow_fading = true;
+            self.frames.request();
+        } else {
+            self.root.set_opacity(to);
+            self.shadow_alpha = Tween::at(to, now);
+            self.apply_shadow_alpha(now);
+        }
+    }
+
     /// The Peek is over (or its fade was cancelled): opaque with its shadow again, unless a
     /// show / hide fade took the root meanwhile or the window was hidden, which rest it
     /// themselves.
@@ -563,20 +663,31 @@ impl FenceViewState {
         true
     }
 
-    /// Title on hover for this fence: its own choice, else the global setting. A fence whose
-    /// tabs are on the left has no title row to fold away.
+    /// Title on hover for this fence: its own choice, else the global setting; 「不显示」
+    /// folds the row the same way. A fence whose tabs are on the left has no title row to
+    /// fold away.
     pub(super) fn title_on_hover(&self) -> bool {
         !self.tabs_on_rail()
-            && self
-                .title_on_hover_override
-                .unwrap_or_else(|| self.behavior.title_on_hover.get())
+            && (self.title_hidden
+                || self
+                    .title_on_hover_override
+                    .unwrap_or_else(|| self.behavior.title_on_hover.get()))
     }
 
     /// Whether the title row is shown right now (title-on-hover rule): also while another
-    /// fence is dragged over it to merge and while the title is being renamed.
+    /// fence is dragged over it to merge and while the title is being renamed. With 「不显示」
+    /// the pointer brings it only where it brings a hover-only row past 鼠标移入时保持透明:
+    /// in a rolled-up fence opened by the pointer and while the fence floats (Peek), and in a
+    /// fence whose tabs run along the top: the row holds them, and tabs nobody sees would
+    /// still take presses meant to move the fence.
     pub(super) fn title_visible_target(&self) -> bool {
+        let pointer = self.pointer_reveals()
+            && (!self.title_hidden
+                || self.title_row_strip()
+                || self.peeking
+                || self.behavior.floating.get());
         !self.title_on_hover()
-            || self.pointer_reveals()
+            || pointer
             || self.roll_target()
             || self.merge_hint
             || self.title_renaming
@@ -604,11 +715,11 @@ impl FenceViewState {
     }
 
     /// The title row is folded away and the pointer does not bring it back
-    /// (鼠标移入时保持透明 with title on hover). The row still moves the fence, and the
-    /// pointer over it takes the move cursor, the only sign of where it is; the roll-up
-    /// chevron, which is not drawn then, takes no click.
+    /// (鼠标移入时保持透明 with title on hover, or 「不显示」). The row still moves the fence,
+    /// and the pointer over it takes the move cursor, the only sign of where it is; the
+    /// roll-up chevron, which is not drawn then, takes no click.
     pub(super) fn title_row_unseen(&self) -> bool {
-        self.stays_clear() && !self.title_visible_target()
+        (self.stays_clear() || self.title_hidden) && !self.title_visible_target()
     }
 
     /// Whether floating above other windows (Peek) draws this fence differently: a fully
@@ -728,15 +839,17 @@ impl FenceViewState {
         let cur = window::window_rect(self.hwnd);
         let (cur_w, cur_h) = (cur.right - cur.left, cur.bottom - cur.top);
         // A fence with a left tab column collapses to the column (its title bar) rather than
-        // to a title row: the width moves with the height.
-        let to_w = self.tabs_on_rail().then(|| {
+        // to a title row, and with `rollUp.compactRolled` the title row is only as wide as it
+        // needs: the width moves with the height. Opening goes back to the width it keeps.
+        let to_w = (self.tabs_on_rail() || self.compacts() || self.narrowed()).then(|| {
             if rolled {
                 self.rolled_w_px()
             } else {
                 self.expanded_w_px
             }
         });
-        self.column_collapsed = rolled && to_w.is_some();
+        self.column_collapsed = rolled && self.tabs_on_rail();
+        self.compact_collapsed = rolled && self.compacts();
         self.capped_h_px = None;
         let to_h = if rolled {
             self.rolled_h_px()
@@ -788,6 +901,9 @@ impl FenceViewState {
             );
         } else {
             self.rolled_up = false;
+            if self.script.is_some() {
+                self.queue.push(Command::ToolShownChanged);
+            }
             // Rasterise the content once at its final size; the growing HWND reveals it.
             let w = to_w.unwrap_or_else(|| self.chrome_panel.size_px().0);
             let top = self.content_y;
@@ -797,6 +913,8 @@ impl FenceViewState {
             self.content_panel
                 .visual
                 .set_offset(self.content_x as f32, top as f32, 0.0);
+            self.layout_web();
+            self.web_shown(true);
             if !mid_roll {
                 self.content_panel.visual.set_opacity(0.0);
             }
@@ -837,6 +955,19 @@ impl FenceViewState {
         // for, and it is hidden while rolled).
         if self.tabs.len() > 1 && self.tab_drag.is_none() && !self.tabs_on_rail() {
             self.sync_tab_slides(&prev, now);
+        }
+        // 时钟与日期 or a plugin with a caption (feedback #175): the title row swaps the name for
+        // the time (the caption), or back; the new text fades in as a folder's name does, and
+        // the clock ticks at what it now shows.
+        if self.caption_when_rolled().is_some() {
+            if self.motion.enabled() {
+                self.chrome_fades.snap(ChromeKey::TitleSwap, 1.0, now);
+                self.chrome_fades.set(true, ChromeKey::TitleSwap, 0.0, now);
+            }
+            if self.clock.is_some() {
+                self.arm_clock();
+            }
+            tracing::debug!(fence = %self.fence_id, rolled, "rolled caption: the title row shows the {}", if rolled { "caption" } else { "name" });
         }
         self.frames.request();
     }

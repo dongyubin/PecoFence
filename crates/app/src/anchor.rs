@@ -257,6 +257,9 @@ pub enum MarqueeEvent {
     /// the App, which owns that mode, ends it (the anchor showing the fences by itself left
     /// them over Windows' own icons, with the fences kept on quick hide still away).
     DoubleClickInWindowsDesktop,
+    /// The right button came up on the bare desktop, at this point: Windows' desktop menu opens
+    /// there.
+    MenuAt(POINT),
 }
 
 fn marquee_rect(a: POINT, b: POINT) -> RECT {
@@ -376,6 +379,8 @@ pub struct DesktopAnchor {
     /// Fences the Peek raises a moment later (`hold_for_peek`): another program's window hides
     /// them, and they must be transparent on screen before they come over it.
     peek_held: Vec<HWND>,
+    /// A Peek of this fence alone (a plugin command's shortcut): the others stay where they are.
+    pub peek_only: Option<HWND>,
     /// Called when another application takes the foreground during a peek.
     pub on_peek_interrupted: Option<Box<dyn Fn()>>,
     /// Foreground transitions also signal virtual-desktop switches before registry writes
@@ -435,9 +440,11 @@ pub struct WindowReport {
     pub topmost: usize,
     /// Below the icon host in the z-order: covered by the desktop.
     pub below_host: usize,
-    /// Above a window that is not ours or the desktop's (an app, Settings, a dialog): the fence
-    /// covers it.
+    /// Above a window of another program that is not the desktop (an app, Settings, a dialog):
+    /// the fence covers it.
     pub above_windows: usize,
+    /// The classes of those windows (three at most).
+    pub covered_classes: Vec<String>,
     /// On no monitor at all.
     pub off_screen: usize,
     pub quick_hidden: bool,
@@ -563,6 +570,7 @@ impl DesktopAnchor {
             peeking: false,
             peek_shown: Vec::new(),
             peek_held: Vec::new(),
+            peek_only: None,
             on_peek_interrupted: None,
             on_foreground_changed: None,
             on_desktop_front: None,
@@ -857,7 +865,7 @@ impl DesktopAnchor {
         let mut refused = None;
         self.with_anchoring(|s| {
             for (f, shadow) in s.fences.clone() {
-                if s.peek_held.contains(&f) {
+                if s.peek_held.contains(&f) || s.peek_only.is_some_and(|only| only != f) {
                     continue;
                 }
                 for h in std::iter::once(f).chain(shadow) {
@@ -1051,8 +1059,13 @@ impl DesktopAnchor {
     /// front), so waiting for that event lost the double-click. Windows 10 often reports no
     /// event for a click on the desktop from any window (an app that opened at sign-in, a
     /// virtual desktop switch): there they are followed all the time. The sink takes only
-    /// presses on the bare desktop (`begin_marquee`); it costs one message per pointer move
-    /// (measured: under 1 % of a core while the pointer moves without a pause).
+    /// presses on the bare desktop (`begin_marquee`); it costs one message per pointer report,
+    /// about 22 us on Server 2022 and 1.8 us on Server 2025 (GitHub #251: 1.2 to 2.8 % of a core
+    /// at 1,000 reports a second). Following them only while the desktop, the taskbar or no
+    /// window is in front was tried (2026-11-22): every case in PF-Win10 worked as before but the
+    /// one at sign-in, where the click on the desktop from the window that opened then (Notepad
+    /// from the Startup folder, then Windows' Copilot) came without an event and the poll found
+    /// the desktop in front only after that press: the first double-click was lost.
     fn follows_desktop_clicks(&self, hwnd: HWND) -> bool {
         self.generation == Generation::Legacy
             || hwnd.0.is_null()
@@ -1342,11 +1355,15 @@ impl DesktopAnchor {
             self.quick
                 .desktop_activated(sink_was_on, held, Instant::now(), pt);
             // The press that activated the desktop reached Explorer before the sink existed: a
-            // drag it starts still draws a marquee (from where the pointer is now). Activated
-            // any other way, the desktop ends the fence selection like a click on it does,
-            // unless a dialog opened from a fence just closed (the fence takes it back below).
+            // drag it starts still draws a marquee (from where the pointer is now). A press the
+            // sink already took keeps its own point: this event can come 200 ms into the drag,
+            // and starting again there moved the rectangle's corner (0.5.1 release test).
+            // Activated any other way, the desktop ends the fence selection like a click on it
+            // does, unless a dialog opened from a fence just closed (the fence takes it back below).
             if held {
-                self.begin_marquee(pt);
+                if self.quick.marquee_origin.is_none() {
+                    self.begin_marquee(pt);
+                }
             } else if back_to.is_none() {
                 self.emit_marquee(MarqueeEvent::Pressed {
                     additive: additive_modifier(),
@@ -1499,6 +1516,9 @@ impl DesktopAnchor {
                     let _ = desktop::set_topmost(*w, true);
                 }
                 for (f, shadow) in s.fences.clone() {
+                    if s.peek_only.is_some_and(|only| only != f) {
+                        continue;
+                    }
                     // One that quick hide is still fading out is visible until the fade ends.
                     let quick_hidden =
                         s.quick.fences_hidden && !s.quick_hide_excluded.contains(&(f.0 as isize));
@@ -1523,6 +1543,7 @@ impl DesktopAnchor {
         } else {
             self.topmost_refused = false;
             self.peek_held.clear();
+            self.peek_only = None;
             self.with_anchoring(|s| {
                 for (f, shadow) in s.fences.clone() {
                     for h in std::iter::once(f).chain(shadow) {
@@ -1676,6 +1697,9 @@ impl DesktopAnchor {
         if buttons.left_down {
             self.quick.seen.presses += 1;
         }
+        if buttons.right_up {
+            self.on_desktop_menu_button_up();
+        }
         if !buttons.left_down && !buttons.left_up {
             self.track_marquee();
             return;
@@ -1726,6 +1750,32 @@ impl DesktopAnchor {
             );
             self.quick.pending_toggle = Some(pt);
             self.sentinel.set_timer(TIMER_QUICKHIDE, QUICKHIDE_DELAY_MS);
+        }
+    }
+
+    /// The right button came up: on the bare desktop Windows opens its menu there, and what its
+    /// 新建 and 粘贴 make goes to that spot on a Windows desktop (#238). The App keeps the point
+    /// for the next new icons of 「桌面」 when it places them freely.
+    fn on_desktop_menu_button_up(&mut self) {
+        // With Windows' own icons shown 「桌面」 does not arrange like the desktop, and asking
+        // Explorer which icon is under the pointer (up to 200 ms) would come just as it builds
+        // its menu.
+        if !shell_icons::desktop_icons_hidden() {
+            return;
+        }
+        let pt = window::cursor_pos();
+        let hit = desktop::window_from_point(pt.x, pt.y);
+        let root = desktop::root_ancestor(hit);
+        // Windows' icons are hidden here, so none can be under the pointer.
+        let bare = !self.all_windows().contains(&root) && self.is_desktop_window(hit);
+        tracing::debug!(
+            ?pt,
+            bare,
+            hit = %desktop::class_name(hit),
+            "right button up while the desktop is in front"
+        );
+        if bare {
+            self.emit_marquee(MarqueeEvent::MenuAt(pt));
         }
     }
 
@@ -2279,22 +2329,41 @@ impl DesktopAnchor {
         let below_host = |w: HWND| {
             host_at.is_some_and(|i| order.iter().position(|&x| x == w).is_some_and(|p| p > i))
         };
-        let ours = self.all_windows();
-        let above_windows = |w: HWND| {
-            let Some(at) = order.iter().position(|&x| x == w) else {
-                return false;
-            };
-            // The windows between the fence and the host (none for a fence below the host).
-            let between = order.get(at + 1..host_at.unwrap_or(order.len()));
-            between.is_some_and(|between| {
-                between.iter().any(|&x| {
-                    !ours.contains(&x)
-                        && !is_drag_overlay(x)
-                        && !self.is_desktop_window(x)
-                        && desktop::has_visible_surface(x)
-                })
+        // Windows of other programs only: our own (a card, the settings, the Peek's box) cover
+        // nothing a user would miss.
+        let me = std::process::id();
+        let covered: Vec<Vec<HWND>> = self
+            .fences
+            .iter()
+            .map(|(f, _)| {
+                let Some(at) = order.iter().position(|x| x == f) else {
+                    return Vec::new();
+                };
+                // The windows between the fence and the host (none for a fence below the host).
+                order
+                    .get(at + 1..host_at.unwrap_or(order.len()))
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .filter(|&x| {
+                        desktop::window_pid(x) != me
+                            && !self.is_desktop_window(x)
+                            && desktop::has_visible_surface(x)
+                    })
+                    .collect()
             })
-        };
+            .collect();
+        // What they are, for the report: the first three classes.
+        let mut covered_classes: Vec<String> = Vec::new();
+        for &w in covered.iter().flatten() {
+            let cls = desktop::class_name(w);
+            if covered_classes.len() < 3 && !covered_classes.contains(&cls) {
+                covered_classes.push(cls);
+            }
+        }
+        if !covered_classes.is_empty() {
+            tracing::debug!(classes = ?covered_classes, "fences above windows of other programs");
+        }
         let screens: Vec<RECT> = pecofence_platform::monitors::enumerate()
             .iter()
             .map(|m| m.bounds)
@@ -2313,7 +2382,8 @@ impl DesktopAnchor {
             cloaked: count(&desktop::is_cloaked),
             topmost: count(&desktop::is_topmost),
             below_host: count(&below_host),
-            above_windows: count(&above_windows),
+            above_windows: covered.iter().filter(|c| !c.is_empty()).count(),
+            covered_classes,
             off_screen: count(&off_screen),
             quick_hidden: self.quick.fences_hidden,
             peeking: self.peeking,

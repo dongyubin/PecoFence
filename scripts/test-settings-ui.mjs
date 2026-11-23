@@ -13,13 +13,14 @@ const fixture = {
   type: 'state',
   locale: 'zh-CN', translations: {},
   settings: {
-    language: 'zh-CN',
-    autostart: false, hideRealIcons: false, keepIconsHidden: false, hideInboxWhenIconsShown: false, offerNewFence: true, featureTips: true, showTrayIcon: true, autoCheckUpdates: true, perDesktopFences: false, quickHide: { enabled: true },
-    showDesktop: 'keepVisible', theme: 'dark', themeStyle: 'fluent', labelColor: 'auto', titleAlign: 'left', tabBar: 'top', backdrop: 'acrylic', iconSize: 48,
+    language: 'zh-CN', idleOpacity: 1,
+    autostart: false, hideRealIcons: false, keepIconsHidden: false, hideInboxWhenIconsShown: false, offerNewFence: true, featureTips: true, undoNotices: true, showTrayIcon: true, autoCheckUpdates: true, perDesktopFences: false, quickHide: { enabled: true },
+    showDesktop: 'keepVisible', theme: 'dark', menuColor: 'followMode', themeStyle: 'fluent', labelColor: 'auto', titleAlign: 'left', tabBar: 'top', backdrop: 'acrylic', iconSize: 48,
+    zoom: { enabled: true },
     icons: { tintRgb: null, tintStrength: 0.6, chameleon: false, shortcutArrows: true },
-    rollUp: { hoverPeek: true, clickToExpand: false, pushNeighbors: true, titleOnHover: false, hideInactiveScrollbar: false, switchTabOnHover: false, hideCountAndChevron: false },
+    rollUp: { hoverPeek: true, clickToExpand: false, pushNeighbors: true, titleOnHover: false, hideInactiveScrollbar: false, switchTabOnHover: false, hideCountAndChevron: false, compactRolled: false },
     snapping: { enabled: true, gapPx: 8, sizeToCells: false, guideLines: true }, peek: { enabled: true, dim: true, hotkey: 'ctrlAltSpace', doubleCtrl: false },
-    tools: { enabled: false, clockSeconds: false, dialogJump: false, everything: false },
+    tools: { enabled: false, clockSeconds: false, dialogJump: false, everything: false, allowSystem: false },
   },
   rules: {
     keepUpdated: true, defaultTarget: 'inbox', unmatched: 'defaultTarget',
@@ -43,6 +44,7 @@ const fixture = {
   version: 'test', configPath: 'C:\\PecoFence\\config.json', memoryMb: 28, itemCount: 12,
   themeMode: 'dark', accent: '#60CDFF',
   customThemes: ['Frosted Glass', 'Warm'], customThemeError: null, styleInUse: 'fluent',
+  fontFamilies: ['Arial', 'Malgun Gothic', '微软雅黑'],
   peekHotkey: {
     chosen: { mods: 3, vk: 32, keys: ['Ctrl', 'Alt', '空格'], label: 'Ctrl+Alt+空格' },
     active: { mods: 3, vk: 32, keys: ['Ctrl', 'Alt', '空格'], label: 'Ctrl+Alt+空格' },
@@ -166,6 +168,10 @@ function bridge() {
           else if (message.prop !== 'dockTop') fence[message.prop] = message.value;
           if (message.prop === 'spacingPx') fence.spacing = message.value <= -8 ? 'compact' : message.value >= 12 ? 'loose' : 'normal';
         }
+        // 应用到所有栅栏 and its 撤销: many options of many fences at once.
+        if (message.type === 'setFences') {
+          for (const c of message.changes) { const fence = state.fences.find(f => f.id === c.id); if (fence) fence[c.prop] = c.value; }
+        }
         window.testShowFence = (id) => receive({ data: { type: 'showFence', id } });
         window.testShowFeedback = (crash) => receive({ data: { type: 'showFeedback', crash } });
         if (message.name === 'feedbackInfo') {
@@ -194,7 +200,7 @@ function bridge() {
           state.snapshots.splice(window.testDeletedSnapshot.at, 0, window.testDeletedSnapshot.gone);
           window.testDeletedSnapshot = null;
         }
-        if (['ready', 'patchSettings', 'setRules', 'setFence'].includes(message.type) || message.type === 'action') {
+        if (['ready', 'patchSettings', 'setRules', 'setFence', 'setFences'].includes(message.type) || message.type === 'action') {
           setTimeout(window.testRefresh, 0);
         }
       },
@@ -299,6 +305,36 @@ async function runTests() {
       assert(label?.trim(), 'Unnamed control: ' + (el.id || el.dataset.bind));
     }
   });
+  await test('Idle opacity preserves presets, f32 rounding and custom values', async () => {
+    doc = await reset();
+    const win = frame.contentWindow;
+    const select = () => doc.querySelector('[data-bind=idleOpacity]');
+    assert(select().value === '1', 'Idle fading must default to off');
+    assert(select().selectedOptions[0].textContent === '不淡化', 'The off entry must say 不淡化: ' + select().selectedOptions[0].textContent);
+    win.testState.settings.idleOpacity = 0.44999998807907104;
+    win.testRefresh(); await settle();
+    assert(select().value === '0.45', 'Rounded f32 must select the 45% preset');
+    win.testState.settings.idleOpacity = 0.37;
+    win.testRefresh(); await settle();
+    win.testRefresh(); await settle();
+    assert(select().value === '0.37', 'Custom CLI opacity must stay selected');
+    assert(select().querySelectorAll('[data-custom]').length === 1, 'Refresh duplicated the custom option');
+    select().value = '0.25';
+    select().dispatchEvent(new win.Event('change', { bubbles: true }));
+    await settle();
+    const message = win.testMessages.filter(m => m.type === 'patchSettings').at(-1);
+    assert(message?.settings.idleOpacity === 0.25, 'Dropdown must post a number, not a string');
+    // 查找设置 finds the card by its title, by another name and by one of its choices.
+    const box = doc.getElementById('settingsSearch');
+    const hits = text => {
+      box.value = text; box.dispatchEvent(new win.Event('input', { bubbles: true }));
+      return [...doc.querySelectorAll('#settingsSearchList [role=option] b')].map(b => b.textContent);
+    };
+    for (const text of ['不透明度', '淡出', '45%', '不淡化']) assert(hits(text).includes('闲置时的不透明度'), `查找设置 "${text}": ` + hits(text).join(' | '));
+    const icons = [...doc.querySelectorAll('#page-general .card .ic')].map(i => i.textContent);
+    assert(icons.filter(i => i === select().closest('.card').querySelector('.ic').textContent).length === 1, 'The card shares its icon with another card of the page');
+    doc = await reset();
+  });
   await test('Notification icons render glyphs rather than escaped code text', async () => {
     const toast = doc.getElementById('toast');
     const icon = toast.querySelector('.ic');
@@ -330,46 +366,210 @@ async function runTests() {
       }
     }
   });
-  await test('Tools page: one switch, a new note, one clock, the examples and the guide', async () => {
+  await test('Tools page: the 小工具 switch, the own script, the plugin list and the Windows functions switch', async () => {
     doc = await reset();
     doc.querySelector('[data-page=tools]').click();
     const page = doc.getElementById('page-tools');
-    assert(page.querySelectorAll('.toggle').length === 1, 'The tools page has more than one switch');
+    const binds = [...page.querySelectorAll('.toggle')].map(t => t.dataset.bind).join(' ');
+    assert(binds === 'tools.enabled tools.allowSystem', 'The tools page switches: ' + binds);
     for (const gone of ['tools.notes', 'tools.clock', 'tools.scripts', 'tools.clockSeconds']) {
       assert(!doc.querySelector(`[data-bind="${gone}"]`), gone + ' still has a switch');
     }
-    assert(!doc.getElementById('noteCount') && !doc.getElementById('newScriptExample'), 'The count line or 添加示例… is still there');
-    const titles = [...page.querySelectorAll('.card.child .t')].map(t => t.textContent).join(' / ');
-    assert(titles === '便签与待办 / 时钟 / 天气 / GitHub 仓库动态 / 电脑状态 / 用自己的脚本', 'Rows: ' + titles);
-    const before = frame.contentWindow.testMessages.length;
-    doc.querySelector('[data-bind="tools.enabled"]').click();
-    const patch = frame.contentWindow.testMessages.slice(before).find(m => m.type === 'patchSettings');
-    assert(patch && patch.settings.tools.enabled === true, 'The 小工具 switch not posted');
-    const last = () => frame.contentWindow.testMessages.at(-1);
-    doc.getElementById('newNote').click();
-    assert(last().type === 'action' && last().name === 'newNote', 'New note not asked for: ' + JSON.stringify(last()));
-    const clock = doc.getElementById('newClock');
-    assert(!clock.disabled && clock.textContent === '添加', 'Clock button wrong without a clock: ' + clock.textContent);
-    clock.click();
-    assert(last().name === 'newClock', 'New clock not asked for');
-    for (const [id, example] of [['addWeather', 'weather'], ['addGitHub', 'github'], ['addStatus', 'status']]) {
-      doc.getElementById(id).click();
-      assert(last().name === 'newScriptExample' && last().example === example, id + ' sent ' + JSON.stringify(last()));
+    for (const gone of ['newNote', 'newClock', 'addWeather', 'addGitHub', 'addStatus', 'noteCount', 'newScriptExample']) {
+      assert(!doc.getElementById(gone), gone + ' is still there');
     }
+    const titles = [...page.querySelectorAll('.card.child .t')].map(t => t.textContent).join(' / ');
+    assert(titles === '用自己的脚本', 'Rows: ' + titles);
+    const sent = (from) => frame.contentWindow.testMessages.slice(from).find(m => m.type === 'patchSettings');
+    let before = frame.contentWindow.testMessages.length;
+    doc.querySelector('[data-bind="tools.enabled"]').click();
+    assert(sent(before)?.settings.tools.enabled === true, 'The 小工具 switch not posted');
+    before = frame.contentWindow.testMessages.length;
+    doc.querySelector('[data-bind="tools.allowSystem"]').click();
+    assert(sent(before)?.settings.tools.allowSystem === true, 'The Windows functions switch not posted');
+    const last = () => frame.contentWindow.testMessages.at(-1);
     doc.getElementById('newScript').click();
     assert(last().name === 'newScript', 'Own script not asked for');
     doc.getElementById('scriptGuide').click();
     assert(last().name === 'scriptGuide', 'Guide not asked for');
-    // One clock at most: its button greys out while the desktop has one.
-    current().fences.push({ ...current().fences[0], id: 'clock-a', title: 'Clock', tool: { kind: 'clock' } });
+    // A note is no rule target.
     current().fences.push({ ...current().fences[0], id: 'note-a', title: 'Note A', tool: { kind: 'note' } });
     frame.contentWindow.testRefresh();
     await settle();
-    assert(clock.disabled && clock.textContent === '已在桌面上', 'Clock button not greyed with a clock: ' + clock.textContent);
-    // A note is no rule target.
     rulesPage(doc);
     assert(![...doc.querySelectorAll('#nrTarget option')].some(o => o.value === 'note-a'), 'A note is offered as a rule target');
-    current().fences.splice(-2);
+    current().fences.splice(-1);
+    doc = await reset();
+  });
+  await test('Plugin list: tags, details with a form per fence, the install warning', async () => {
+    doc = await reset();
+    // Every field the host sends (plugins_json), so the page meets what the app gives it.
+    const perms = { network: [], links: [], system: [], clipboard: 'none', background: false, folders: false, notify: false,
+      launch: false, drop: [], commands: [], media: 'none', apps: [], local: { loopback: [], lan: [] } };
+    const settings = [
+      { key: 'city', type: 'text', label: '城市', options: [] },
+      { key: 'unit', type: 'choice', label: '单位', options: [{ value: 'c', label: '摄氏' }, { value: 'f', label: '华氏' }] },
+      { key: 'tomorrow', type: 'switch', label: '显示明天', options: [] },
+    ];
+    const values = (city) => ({ city, unit: 'c', tomorrow: false });
+    const fence = (id, title, city) => ({ id, title, values: values(city), items: [], keys: [] });
+    current().plugins = { status: 'ready', held: false, open: null, list: [
+      { ...perms, id: 'weather', name: '天气', description: '今天和明天的天气', author: 'DayuanJiang', version: '1.0.0', installed: true, layer: 'light',
+        network: ['wttr.in'], state: 'installed', reason: null, page: true, settings,
+        fences: [fence('f-1', '东京', 'Tokyo'), fence('f-2', '大阪', 'Osaka')] },
+      { ...perms, id: 'runner', name: 'Runner', description: 'Runs ipconfig', author: 'tester', version: '2.0.0', installed: false, layer: 'light',
+        clipboard: 'write', system: ['ipconfig.exe'], state: 'install', reason: null, page: true, settings: [], fences: [], shown: '2.0.0 light runner' },
+      { ...perms, id: 'webdemo', name: 'Web demo', description: 'A page', author: 'tester', version: '1.0.0', installed: false, layer: 'web',
+        state: 'install', reason: null, page: true, settings: [], fences: [] },
+    ] };
+    frame.contentWindow.testRefresh();
+    await settle();
+    doc.querySelector('[data-page=tools]').click();
+    const rows = () => [...doc.querySelectorAll('#pluginList .pl-row')];
+    const tags = (i) => [...rows()[i].querySelectorAll('.pl-tags span')].map(s => s.textContent).join(' ');
+    assert(rows().length === 3, 'Rows: ' + rows().length);
+    assert(tags(0) === '联网' && tags(1) === '剪贴板 启动程序' && tags(2) === '占用内存较多', 'Tags: ' + [0, 1, 2].map(tags).join(' | '));
+    // Grey tags; only 启动程序 is yellow.
+    const colour = (s) => frame.contentWindow.getComputedStyle(s).backgroundColor;
+    const spans = rows().flatMap(r => [...r.querySelectorAll('.pl-tags span')]);
+    const yellow = spans.filter(s => s.textContent === '启动程序'), grey = spans.filter(s => s.textContent !== '启动程序');
+    assert(yellow.length === 1 && grey.every(s => colour(s) === colour(grey[0]) && colour(s) !== colour(yellow[0])),
+      'Tag colours: ' + spans.map(s => s.textContent + ' ' + colour(s)).join(' | '));
+    rows()[0].click();
+    await settle();
+    const forms = [...doc.querySelectorAll('#pluginList .pl-form')];
+    assert(forms.length === 2 && forms[1].textContent.includes('栅栏“大阪”的设置'), 'Forms: ' + forms.map(f => f.textContent).join(' | '));
+    const detail = doc.querySelector('#pluginList .pl-detail').textContent;
+    assert(detail.includes('联网：wttr.in') && detail.includes('卸载') && detail.includes('在 GitHub 上看介绍'), 'Details: ' + detail);
+    const last = () => frame.contentWindow.testMessages.at(-1);
+    const city = forms[1].querySelector('input[type=text]');
+    assert(city.value === 'Osaka' && forms[0].querySelector('input[type=text]').value === 'Tokyo', 'City boxes: ' + city.value);
+    city.focus();
+    city.value = 'Kyoto';
+    // A state that comes while the box is typed in keeps the box.
+    frame.contentWindow.testRefresh();
+    await settle();
+    assert(doc.activeElement === city, 'The box being typed in was drawn again');
+    city.dispatchEvent(new frame.contentWindow.Event('change', { bubbles: true }));
+    const m = last();
+    assert(m.name === 'pluginSetting' && m.id === 'weather' && m.fence === 'f-2' && m.key === 'city' && m.value === 'Kyoto', 'Text setting sent: ' + JSON.stringify(m));
+    city.blur();
+    await settle();
+    const form1 = doc.querySelectorAll('#pluginList .pl-form')[0];
+    const unit = form1.querySelector('select');
+    unit.value = 'f';
+    unit.dispatchEvent(new frame.contentWindow.Event('change', { bubbles: true }));
+    assert(last().fence === 'f-1' && last().key === 'unit' && last().value === 'f', 'Choice sent: ' + JSON.stringify(last()));
+    form1.querySelector('.toggle').click();
+    assert(last().fence === 'f-1' && last().key === 'tomorrow' && last().value === true, 'Switch sent: ' + JSON.stringify(last()));
+    // The install warning: what it does, the promise, and for programs the stricter paragraph.
+    rows()[1].querySelector('button').click();
+    const back = doc.getElementById('plBack'), sys = doc.getElementById('plSystem');
+    const text = back.textContent;
+    assert(!back.hidden && text.includes('它会做：') && text.includes('写入剪贴板') && text.includes('启动这些程序：ipconfig.exe') && text.includes('插件只能做这里列出的事，每个版本都经过自动检查和审查。'), 'Warning: ' + text);
+    assert(!sys.hidden && sys.textContent.includes('ipconfig.exe') && sys.textContent.includes('这些程序能做你的账号能做的任何事') && !doc.getElementById('plSystemOff').hidden, 'Programs paragraph: ' + sys.textContent);
+    const box = frame.contentWindow.getComputedStyle(back.querySelector('.pl-warn')).backgroundColor;
+    assert(box === 'rgb(67, 53, 25)', 'The warning box is not the caution colour: ' + box);
+    const strict = frame.contentWindow.getComputedStyle(sys).backgroundColor;
+    assert(strict !== box, 'The programs paragraph has the first box\'s tint: ' + strict);
+    assert(doc.getElementById('plChanged').hidden, 'The changed note shows on a first warning');
+    doc.getElementById('plOk').click();
+    assert(back.hidden && last().name === 'pluginInstall' && last().id === 'runner' && last().shown === '2.0.0 light runner', 'Install not asked for with what was shown: ' + JSON.stringify(last()));
+    // The host refused it (the entry changed meanwhile): the warning shows again, saying so.
+    current().plugins.ask = 'runner';
+    frame.contentWindow.testRefresh();
+    await settle();
+    assert(!back.hidden && !doc.getElementById('plChanged').hidden && doc.getElementById('plChanged').offsetHeight > 0, 'The warning did not show again');
+    doc.getElementById('plCancel').click();
+    // Cancelled: closing and opening a row draws the list again, without the warning. A row
+    // closes with the cards' motion (at most 400 ms).
+    const closing = () => new Promise(resolve => setTimeout(resolve, 420));
+    rows()[0].click();
+    await closing();
+    rows()[0].click();
+    await settle();
+    assert(back.hidden, 'The warning came back after its cancel');
+    current().plugins.ask = null;
+    // A plugin row has no empty icon space: its text starts at the card's padding.
+    const pad = frame.contentWindow.getComputedStyle(rows()[1]).paddingLeft;
+    assert(pad === '16px', 'Plugin row padding: ' + pad);
+    // With the switch on, the paragraph does not ask for it; a plugin without programs has none.
+    current().settings.tools.allowSystem = true;
+    frame.contentWindow.testRefresh();
+    await settle();
+    rows()[1].querySelector('button').click();
+    assert(doc.getElementById('plSystemOff').hidden, 'The switch is asked for while on');
+    doc.getElementById('plCancel').click();
+    rows()[2].querySelector('button').click();
+    assert(sys.hidden && back.textContent.includes('用网页显示内容，占用内存较多'), 'Web plugin warning: ' + back.textContent);
+    doc.getElementById('plCancel').click();
+    assert(last().name !== 'pluginInstall' || last().id === 'runner', 'Cancel installed');
+    // An update by another author names the one before.
+    const runner = current().plugins.list[1];
+    current().plugins.list[1] = { ...runner, state: 'confirm', installed: true, authorBefore: 'first-author' };
+    frame.contentWindow.testRefresh();
+    await settle();
+    rows()[1].querySelector('button').click();
+    const by = doc.getElementById('plBy').textContent;
+    assert(by === '作者换了，原来是 first-author，现在是 tester。审查过的版本是 2.0.0。', 'Author change: ' + by);
+    doc.getElementById('plCancel').click();
+    current().plugins.list[1] = runner;
+    frame.contentWindow.testRefresh();
+    await settle();
+    // 插件设置 in a fence's menu: the details open at that fence's settings.
+    rows()[0].click();
+    await closing();
+    assert(!doc.querySelector('#pluginList .pl-detail'), 'Details did not close');
+    current().plugins.open = [1, 'weather', 'f-2'];
+    frame.contentWindow.testRefresh();
+    await settle();
+    const opened = doc.querySelectorAll('#pluginList .pl-form');
+    assert(opened.length === 2 && opened[1].classList.contains('pl-flash') && !opened[0].classList.contains('pl-flash'), 'Not opened at the fence');
+    delete current().plugins;
+    current().settings.tools.allowSystem = false;
+    doc = await reset();
+  });
+  await test('Plugin warning of interface 3: each new permission, folders any and a command\'s own key', async () => {
+    doc = await reset();
+    const perms = { network: [], links: [], system: [], clipboard: 'none', background: false, folders: 'any', notify: false,
+      launch: false, drop: [], commands: ['显示放大镜'], media: 'none', apps: [], local: { loopback: [], lan: [] },
+      screen: true, pointer: true, focus: true, camera: true, microphone: true, location: true, webrtc: true,
+      commandKeys: [['Ctrl+Shift+M', '显示放大镜']] };
+    current().plugins = { status: 'ready', held: false, open: null, list: [
+      { ...perms, id: 'magnifier', name: '放大镜', description: '放大鼠标附近', author: 'tester', version: '1.0.0', installed: false,
+        layer: 'web', state: 'install', reason: null, page: true, settings: [], fences: [], shown: '1.0.0 web magnifier' },
+    ] };
+    frame.contentWindow.testRefresh();
+    await settle();
+    doc.querySelector('[data-page=tools]').click();
+    doc.querySelector('#pluginList .pl-row button').click();
+    const text = doc.getElementById('plBack').textContent;
+    for (const line of ['读写你选的文件夹，任何类型的文件都能写', '能看到你的屏幕：每次开始时，由你选择共享哪个屏幕或窗口',
+      '知道鼠标在屏幕上的位置', '知道键盘焦点和输入光标在哪里', '能使用摄像头', '能使用麦克风', '能知道这台电脑的位置',
+      '能通过公网和其他电脑直接连接', '自带快捷键 Ctrl+Shift+M：显示放大镜']) {
+      assert(text.includes(line), 'The warning lacks ' + line + ': ' + text);
+    }
+    assert(!text.includes('只读不写') && !text.includes('读写你选的文件夹（装好后由你来选）'), 'Another folders line: ' + text);
+    doc.getElementById('plCancel')?.click();
+    doc = await reset();
+  });
+  await test('Plugin list without an index: no answer, or one that did not pass its check', async () => {
+    doc = await reset();
+    const shows = async (status) => {
+      current().plugins = { status, held: false, open: null, list: [] };
+      frame.contentWindow.testRefresh();
+      await settle();
+      doc.querySelector('[data-page=tools]').click();
+      const list = doc.getElementById('pluginList');
+      return [list.textContent, !![...list.querySelectorAll('button')].find(b => b.textContent === '重试')];
+    };
+    const [offline, retry1] = await shows('offline');
+    assert(offline.includes('暂时连不上插件目录') && retry1, 'Offline: ' + offline);
+    const [unverified, retry2] = await shows('unverified');
+    assert(unverified.includes('插件目录没有通过校验') && !unverified.includes('连不上') && retry2, 'Unverified: ' + unverified);
+    const lede = doc.querySelector('#page-tools .page-lede');
+    assert(lede && lede.textContent.includes('插件商店') && lede.textContent.includes('照常能用'), 'Lede: ' + (lede && lede.textContent));
+    delete current().plugins;
     doc = await reset();
   });
   await test('文字大小 for notes and script fences, not for a clock or an ordinary fence', async () => {
@@ -561,12 +761,74 @@ async function runTests() {
     assert(!doc.getElementById('fenceTransparentOnHover').hidden && !doc.querySelector('[data-fence=transparentOnHover]').classList.contains('on'), 'Stay-transparent switch not offered for a fully transparent fence, or on');
     doc.querySelector('[data-fence=transparentOnHover]').click(); await settle();
     assert(messages().at(-1).id === 'fence-b' && messages().at(-1).prop === 'transparentOnHover' && messages().at(-1).value === true, 'Stay transparent not posted');
+    assert([...doc.getElementById('fenceTitleOnHover').options].map(o => o.value).join() === 'default,always,hover,never', 'Title row choices: ' + [...doc.getElementById('fenceTitleOnHover').options].map(o => o.value).join());
+    change(doc, 'fenceTitleOnHover', 'never'); await settle();
+    assert(messages().at(-1).id === 'fence-b' && messages().at(-1).prop === 'titleOnHover' && messages().at(-1).value === 'never', 'No title row (不显示) not posted');
     change(doc, 'fenceSel', 'fence-a');
     assert(doc.querySelector('[data-fence=iconAlign]').value === 'left', 'Left icon alignment not shown');
     assert(doc.querySelector('[data-fence=iconAlign] [value=right]'), 'Right icon alignment missing');
     assert(doc.getElementById('fenceTransparentOnHover').hidden, 'Stay-transparent switch offered for a fence that is not fully transparent');
     change(doc, 'fenceIconAlign', 'center'); await settle();
     assert(messages().at(-1).id === 'fence-a' && messages().at(-1).prop === 'iconAlign' && messages().at(-1).value === 'center', 'Icon alignment not posted');
+  });
+  await test('应用到所有栅栏 gives one group of options to the other fences, leaves the desktop-like 「桌面」 alone, and 撤销 sets them back', async () => {
+    doc = await reset();
+    doc.querySelector('[data-page=fences]').click();
+    const batches = () => frame.contentWindow.testMessages.filter(m => m.type === 'setFences');
+    const fence = id => current().fences.find(f => f.id === id);
+    change(doc, 'fenceSel', 'portal'); await settle();
+    assert(!doc.getElementById('fenceLooksAll').hidden && !doc.getElementById('fenceLayoutAll').hidden, 'Apply-to-all cards hidden with other fences there');
+    doc.getElementById('fenceLayoutAllBtn').click(); await settle();
+    const layout = batches().at(-1);
+    assert(layout && layout.what === 'apply_to_all', 'No batch posted: ' + JSON.stringify(layout));
+    assert(!layout.changes.some(c => c.id === 'inbox'), 'The desktop-like 「桌面」 took the layout');
+    assert(!layout.changes.some(c => !['layout', 'sort', 'reverse', 'foldersFirst', 'iconSize', 'spacingPx', 'labelLines', 'iconAlign'].includes(c.prop)), 'A prop outside 布局 was sent: ' + layout.changes.map(c => c.prop).join());
+    for (const id of ['fence-a', 'fence-b']) assert(fence(id).iconAlign === 'center' && fence(id).iconSize === 32 && fence(id).spacingPx === -12 && fence(id).labelLines === 0, id + ' did not take the layout: ' + JSON.stringify(fence(id)));
+    assert(fence('fence-a').opacity === 'default' && fence('fence-a').tint === null, 'The layout button changed the looks');
+    assert(doc.getElementById('toastText').textContent === '已用到其他 2 个栅栏' && !doc.getElementById('toastUndo').hidden, 'Notice: ' + doc.getElementById('toastText').textContent);
+    doc.getElementById('toastUndo').click(); await settle();
+    assert(batches().at(-1).what === 'apply_to_all_undo', 'Undo not posted');
+    assert(fence('fence-a').iconAlign === 'left' && fence('fence-a').iconSize === 48 && fence('fence-b').iconSize === 96 && fence('fence-b').layout === 'list', 'Undo did not set each fence back: ' + JSON.stringify([fence('fence-a'), fence('fence-b')]));
+    // 外观: the tint goes before the title colour that follows it.
+    doc.getElementById('fenceLooksAllBtn').click(); await settle();
+    const looks = batches().at(-1);
+    const props = looks.changes.filter(c => c.id === 'fence-a').map(c => c.prop);
+    assert(props.indexOf('tint') < props.indexOf('titleColor') && props.includes('opacity'), 'Looks: ' + props.join());
+    assert(fence('fence-a').tint === '123456' && fence('fence-a').titleColor === 'ABCDEF' && fence('fence-a').opacity === 'clear', 'fence-a did not take the looks');
+    assert(fence('inbox').opacity === 'solid', 'The desktop-like 「桌面」 took the looks');
+    doc.getElementById('fenceLooksAllBtn').click(); await settle();
+    assert(doc.getElementById('toastText').textContent === '其他栅栏已经和它一样' && doc.getElementById('toastUndo').hidden, 'Nothing left to change, notice: ' + doc.getElementById('toastText').textContent);
+    change(doc, 'fenceSel', 'inbox'); await settle();
+    assert(doc.getElementById('fenceLooksAll').hidden && doc.getElementById('fenceLayoutAll').hidden, 'Offered for 「桌面」 arranged like the desktop');
+  });
+  await test('菜单颜色 offers 跟随颜色模式, 浅色 and 深色 and posts the choice', async () => {
+    doc = await reset();
+    const sel = doc.querySelector('[data-bind=menuColor]');
+    assert([...sel.options].map(o => o.value).join() === 'followMode,light,dark', 'Options: ' + [...sel.options].map(o => o.value).join());
+    assert(sel.value === 'followMode', 'Default not shown: ' + sel.value);
+    sel.value = 'light'; sel.dispatchEvent(new frame.contentWindow.Event('change', { bubbles: true })); await settle();
+    const patch = frame.contentWindow.testMessages.filter(m => m.type === 'patchSettings').at(-1);
+    assert(patch && patch.settings.menuColor === 'light', 'Not posted: ' + JSON.stringify(patch && patch.settings.menuColor));
+  });
+  await test('字体 lists 默认 and the installed families, each in its face, and posts the choice (feedback #208)', async () => {
+    doc = await reset();
+    const sel = doc.getElementById('fontFamily');
+    assert([...sel.options].map(o => o.value).join() === ',Arial,Malgun Gothic,微软雅黑', 'Options: ' + [...sel.options].map(o => o.value).join());
+    assert(sel.value === '' && sel.options[0].text === '默认', 'Default not shown: ' + sel.value);
+    assert(sel.options[2].style.fontFamily.includes('Malgun Gothic'), 'A family is not shown in its own face');
+    // The language changes while the page is open: 默认 follows it (the release test of 0.5.1).
+    change(doc, 'language', 'en'); await settle();
+    assert(sel.options[0].text === 'Default', '默认 kept its old language: ' + sel.options[0].text);
+    change(doc, 'language', 'zh-CN'); await settle();
+    assert(sel.options[0].text === '默认', '默认 did not come back: ' + sel.options[0].text);
+    const pick = async value => {
+      sel.value = value; sel.dispatchEvent(new frame.contentWindow.Event('change', { bubbles: true })); await settle();
+      return frame.contentWindow.testMessages.filter(m => m.type === 'patchSettings').at(-1);
+    };
+    let patch = await pick('Malgun Gothic');
+    assert(patch && patch.settings.font === 'Malgun Gothic', 'Not posted: ' + JSON.stringify(patch && patch.settings.font));
+    patch = await pick('');
+    assert(patch && patch.settings.font === null, '默认 did not post null: ' + JSON.stringify(patch && patch.settings.font));
   });
   await test('在哪个虚拟桌面显示 lists the desktops, shows the choice and posts it; none for the inbox or one desktop', async () => {
     doc.querySelector('[data-page=fences]').click();
@@ -1358,6 +1620,11 @@ async function runTests() {
     tips.click(); await settle();
     assert(current().settings.featureTips === false, 'Feature tips switch did not post');
     tips.click(); await settle();
+    const undo = doc.querySelector('[data-bind=undoNotices]');
+    assert(undo.getAttribute('aria-checked') === 'true', 'Undo notices not shown on');
+    undo.click(); await settle();
+    assert(current().settings.undoNotices === false, 'Undo notices switch did not post');
+    undo.click(); await settle();
   });
   await test('显示托盘图标: the switch, the 退出 card while it is off, and the search', async () => {
     doc = await reset();
@@ -2229,6 +2496,17 @@ async function runTests() {
     assert(!box.classList.contains('recording') && edit.hidden && choice().value === '3:75' && choiceText() === 'Ctrl + Alt + K', 'Saved shortcut not shown: ' + choiceText());
     assert(current().settings.peek.customHotkey === 'Ctrl+Alt+K', 'Shortcut not saved');
     assert(choice().options.length === 6, 'The recorded combination is not in the list');
+  });
+  await test('自定义… picked with the mouse in the list the page draws still records (feedback #189, #190)', async () => {
+    doc = await reset();
+    doc.querySelector('[data-page=peek]').click();
+    const box = doc.getElementById('peekHotkey'), edit = doc.getElementById('peekHotkeyEdit');
+    // The styled list (appearance: base-select) closes after its change event and gives the
+    // focus back to itself: the recording must survive that.
+    choose('custom'); choice().focus(); await settle();
+    assert(!edit.hidden && box.classList.contains('recording') && doc.activeElement === box && choice().value === 'custom', 'Recording ended when the list took the focus back');
+    press(box, 'k', 75, { ctrlKey: true, shiftKey: true }); await settle();
+    assert(current().settings.peek.customHotkey === 'Ctrl+Shift+K', 'Shortcut not saved: ' + current().settings.peek.customHotkey);
   });
   await test('A refused shortcut keeps recording with the reason; Esc cancels', async () => {
     doc = await reset();
@@ -3620,4 +3898,4 @@ const server = http.createServer(async (request, response) => {
     response.end(String(error));
   }
 });
-server.listen(port, '127.0.0.1', () => console.log(`Settings UI tests: http://127.0.0.1:${port}`));
+server.listen(port, '127.0.0.1', () => console.log(`Settings UI tests: http://127.0.0.1:${server.address().port}`));

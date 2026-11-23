@@ -165,6 +165,17 @@ pub(super) enum TitleColorChoice {
     Rgb([u8; 3]),
 }
 
+/// 「显示标题栏」 of one fence (`titleOnHover`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TitleRow {
+    /// 跟随常规设置: the global 「鼠标悬停时才显示标题栏」.
+    Default,
+    Always,
+    Hover,
+    /// 不显示 (feedback #208): the row never shows; its place still moves the fence.
+    Never,
+}
+
 /// One per-fence option, parsed and range-checked (shared by the settings page's `setFence`
 /// and the CLI's `fences.setOption`).
 #[derive(Clone, Debug, PartialEq)]
@@ -191,8 +202,8 @@ pub(super) enum FenceProp {
     TitleSize(Option<TitleSize>),
     /// 文字大小 of a note or script fence (None = normal).
     TextSize(Option<TitleSize>),
-    /// None = the global `rollUp.titleOnHover`.
-    TitleOnHover(Option<bool>),
+    /// 「显示标题栏」 (`titleOnHover`).
+    TitleOnHover(TitleRow),
     /// 鼠标移入时保持透明: acts while the opacity is 全透明.
     TransparentOnHover(bool),
     /// Regular fences: a double-clicked folder opens inside the fence.
@@ -376,11 +387,12 @@ pub(super) fn parse_fence_prop(
             }
         }
         "titleOnHover" => {
-            const ALLOWED: &[&str] = &["default", "hover", "always"];
+            const ALLOWED: &[&str] = &["default", "hover", "always", "never"];
             FenceProp::TitleOnHover(match as_str(ALLOWED)? {
-                "default" => None,
-                "hover" => Some(true),
-                "always" => Some(false),
+                "default" => TitleRow::Default,
+                "hover" => TitleRow::Hover,
+                "always" => TitleRow::Always,
+                "never" => TitleRow::Never,
                 _ => return Err(bad(ALLOWED)),
             })
         }
@@ -425,7 +437,8 @@ pub(super) fn parse_fence_prop(
         "noteText" => FenceProp::NoteText(as_str(&["<text>"])?.replace("\r\n", "\n")),
         "scriptPath" => {
             let path = as_str(&["<full path of a script>"])?;
-            if !std::path::Path::new(path).is_file() {
+            // `plugin:<id>`: an installed plugin (a test or a script makes plugin fences so).
+            if super::plugins::plugin_id(path).is_none() && !std::path::Path::new(path).is_file() {
                 return Err(IpcError::invalid_value(
                     format!("no such script: {path}"),
                     &["<full path of an existing .ps1, .py, .cmd, .bat, .js or .exe>"],
@@ -601,6 +614,8 @@ impl App {
         if let Some(w) = self.fences.get(&host) {
             w.set_locked(on);
         }
+        // A rolled row as wide as it needs makes room for the lock glyph, or gives it back.
+        self.apply_auto_height(host);
         self.schedule_save();
     }
 
@@ -745,6 +760,14 @@ impl App {
         if follow {
             title_rgb = tint;
         }
+        // The other tabs whose title follows the window's tint follow the new one.
+        for tab in self.state.tabs_of(host) {
+            let (tab_tint, tab_title, tab_size) = self.style_of(tab);
+            if tab != host && tab_title.is_some() && tab_title == old_tint {
+                self.state.set_style(tab, tab_tint, tint, tab_size);
+                self.refresh_fence(tab);
+            }
+        }
         self.set_fence_style(fence, tint, title_rgb, title_size);
     }
 
@@ -790,10 +813,16 @@ impl App {
         self.schedule_save();
     }
 
-    /// `None` = follow the global 「鼠标悬停时才显示标题栏」.
-    pub(super) fn set_fence_title_on_hover(&mut self, fence: FenceId, on: Option<bool>) {
+    /// 「显示标题栏」 of one fence; `Default` follows the global 「鼠标悬停时才显示标题栏」.
+    pub(super) fn set_fence_title_on_hover(&mut self, fence: FenceId, row: TitleRow) {
         let host = self.state.host_of(fence);
-        self.state.set_title_on_hover(host, on);
+        let on = match row {
+            TitleRow::Hover => Some(true),
+            TitleRow::Always => Some(false),
+            TitleRow::Default | TitleRow::Never => None,
+        };
+        self.state
+            .set_title_on_hover(host, on, row == TitleRow::Never);
         self.apply_fence_appearance(host);
         self.schedule_save();
     }
@@ -848,6 +877,17 @@ impl App {
     }
 
     /// (tint, title colour, title size) of the host window's appearance override.
+    /// Where the state keeps a fence's window (device px, its expanded height).
+    fn saved_rect(&self, fence: FenceId) -> Option<RECT> {
+        let r = self.state.fence_px_rect(self.state.fence(fence)?);
+        Some(RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+    }
+
     fn style_of(&self, host: FenceId) -> (Option<[u8; 3]>, Option<[u8; 3]>, Option<TitleSize>) {
         self.state
             .fence(host)
@@ -903,10 +943,15 @@ impl App {
             Some([0x00, 0x00, 0x00]) => "black".to_string(),
             Some(rgb) => hex(rgb),
         };
-        let title_on_hover = match h.appearance.as_ref().and_then(|a| a.title_on_hover) {
-            None => "default",
-            Some(true) => "hover",
-            Some(false) => "always",
+        let title_on_hover = match h
+            .appearance
+            .as_ref()
+            .map(|a| (a.title_hidden, a.title_on_hover))
+        {
+            Some((true, _)) => "never",
+            None | Some((false, None)) => "default",
+            Some((false, Some(true))) => "hover",
+            Some((false, Some(false))) => "always",
         };
         let title_size = size_name(title_size);
         let spacing = match Spacing::nearest(f.view.spacing) {
@@ -1017,6 +1062,120 @@ impl App {
         self.push_settings_state();
     }
 
+    /// `{"type":"setFences","what":…,"changes":[{"id":…,"prop":…,"value":…}, …]}` from the
+    /// page: 「应用到所有栅栏」 (`what` = `apply_to_all`) and its 撤销 (`apply_to_all_undo`) set
+    /// options on many fences and send one new state. Only the options of the 外观 and 布局
+    /// groups are taken, and none about icons on a tool fence.
+    pub(super) fn on_set_fences(&mut self, v: &serde_json::Value) {
+        const PROPS: &[&str] = &[
+            "opacity",
+            "transparentOnHover",
+            "tint",
+            "tintTitleOnly",
+            "titleColor",
+            "titleSize",
+            "titleOnHover",
+            "layout",
+            "sort",
+            "reverse",
+            "foldersFirst",
+            "iconSize",
+            "spacingPx",
+            "labelLines",
+            "iconAlign",
+        ];
+        let what = match v.get("what").and_then(|w| w.as_str()) {
+            Some("apply_to_all_undo") => "apply_to_all_undo",
+            _ => "apply_to_all",
+        };
+        let changes = v.get("changes").and_then(|c| c.as_array());
+        // 撤销 gives each window back its place and height too: spacing, name lines and icon
+        // size fit a fence's height to its icons, the cell snap can move it left. A window moved
+        // or sized since the apply keeps where the user put it.
+        let windows: Vec<FenceId> = self
+            .state
+            .fences()
+            .iter()
+            .filter(|f| f.tab_host.is_none())
+            .map(|f| f.id)
+            .collect();
+        let put_back: Vec<(FenceId, RECT)> = if what == "apply_to_all_undo" {
+            std::mem::take(&mut self.apply_to_all_rects)
+                .into_iter()
+                .filter(|(id, before, after)| {
+                    before != after && self.saved_rect(*id) == Some(*after)
+                })
+                .map(|(id, before, _)| (id, before))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rects_before: Vec<(FenceId, Option<RECT>)> = windows
+            .iter()
+            .map(|id| (*id, self.saved_rect(*id)))
+            .collect();
+        let (mut changed, mut skipped) = (0, 0);
+        let mut fences = std::collections::HashSet::new();
+        self.fits_at_once = true;
+        for c in changes.into_iter().flatten() {
+            let fence = c
+                .get("id")
+                .and_then(|i| i.as_str())
+                .and_then(|i| uuid::Uuid::parse_str(i).ok());
+            let prop = c.get("prop").and_then(|p| p.as_str());
+            let value = c.get("value").cloned().unwrap_or(serde_json::Value::Null);
+            let (Some(fence), Some(prop)) = (fence, prop.filter(|p| PROPS.contains(p))) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(is_tool) = self.state.fence(fence).map(|f| f.tool.is_some()) else {
+                skipped += 1;
+                continue;
+            };
+            match parse_fence_prop(prop, &value) {
+                Ok(p) if !(is_tool && p.is_about_icons()) => {
+                    if self.apply_fence_prop(fence, p) {
+                        changed += 1;
+                    }
+                    fences.insert(fence);
+                    // As after one change of the CLI: the fences below make room for this one
+                    // (its final height, see `fits_at_once`) before the next grows, so the last
+                    // one in a column is the one kept short.
+                    self.reflow_pushed();
+                }
+                Ok(_) => skipped += 1,
+                Err(error) => {
+                    tracing::warn!(prop, %error, "bad fence property in setFences");
+                    skipped += 1;
+                }
+            }
+        }
+        self.fits_at_once = false;
+        let placed = put_back.len();
+        for (id, rect) in put_back {
+            self.put_fence_at(id, rect);
+        }
+        if placed > 0 {
+            self.reflow_pushed();
+        }
+        if what == "apply_to_all" {
+            self.apply_to_all_rects = rects_before
+                .into_iter()
+                .filter_map(|(id, before)| Some((id, before?, self.saved_rect(id)?)))
+                .collect();
+        }
+        tracing::info!(
+            what,
+            fences = fences.len(),
+            changed,
+            skipped,
+            placed,
+            "settings: options set on several fences"
+        );
+        pecofence_core::usage::event_named("settings.fence", what);
+        self.push_settings_state();
+    }
+
     /// Applies one parsed property to `fence` (window-level ones act on its host, see the
     /// module docs). Returns whether the persisted state actually changed.
     pub(super) fn apply_fence_prop(&mut self, fence: FenceId, prop: FenceProp) -> bool {
@@ -1091,7 +1250,7 @@ impl App {
                 self.set_fence_title_style(fence, title_rgb, size);
             }
             FenceProp::TextSize(size) => self.set_fence_text_size(fence, size),
-            FenceProp::TitleOnHover(on) => self.set_fence_title_on_hover(fence, on),
+            FenceProp::TitleOnHover(row) => self.set_fence_title_on_hover(fence, row),
             FenceProp::TransparentOnHover(on) => self.set_fence_transparent_on_hover(fence, on),
             FenceProp::OpenFoldersInside(on) => self.set_fence_open_folders_inside(fence, on),
             FenceProp::PortalNavigate(on) => self.set_fence_portal_navigate(fence, on),

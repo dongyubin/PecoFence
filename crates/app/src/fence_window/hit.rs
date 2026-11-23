@@ -523,12 +523,14 @@ impl FenceViewState {
             PressTarget::Tab(t) => self.tab_at(x_px, y_px) == Some(t),
             PressTarget::NoteBox(l) => self.note_box_at(x_px, y_px) == Some(l),
             PressTarget::NoteLink(l, s) => self.note_link_at(x_px, y_px) == Some((l, s)),
-            PressTarget::ScriptRow(r) => self.script_row_at(x_px, y_px) == Some(r),
+            PressTarget::ScriptRow(r, c) => self.script_row_at(x_px, y_px) == Some((r, c)),
         }
     }
 
     pub(super) fn grid_metrics(&self) -> GridMetrics {
-        self.grid().metrics(self.chrome.label_line_h())
+        self.grid()
+            .metrics(self.chrome.label_line_h())
+            .scaled(self.zoom_icon)
     }
 
     /// "按时间分组" sections of the current items as delivered (sorted, possibly reversed):
@@ -575,17 +577,25 @@ impl FenceViewState {
                 )
             }
             None => {
-                ItemLayout::Grid(
+                let line_h = self.chrome.label_line_h();
+                // A zoomed fence lays the same grid out at a larger scale; at rest the grid is
+                // the stored one, untouched.
+                let grid = if (self.zoom_icon - 1.0).abs() < f32::EPSILON {
+                    self.grid().grid(line_h, width_dip, n, &spans)
+                } else {
                     self.grid()
-                        .grid(self.chrome.label_line_h(), width_dip, n, &spans),
-                )
+                        .grid_zoomed(line_h, width_dip, n, &spans, self.zoom_icon)
+                };
+                ItemLayout::Grid(grid)
             }
         }
     }
 
-    /// Icon edge in DIPs for the current layout (rows use a small 20 DIP icon).
+    /// Icon edge in DIPs for the current layout (rows: 20 DIPs at the default icon size). The
+    /// zoom factor is part of it: a zoomed fence lays its content out at a larger scale while
+    /// the grid keeps its column count, and every hit test reads the same number.
     pub(super) fn icon_dip(&self) -> f32 {
-        crate::layout::icon_dip(self.layout, self.icon_size)
+        crate::layout::icon_dip(self.layout, self.icon_size) * self.zoom_icon
     }
 
     pub(super) fn row_metrics(&self) -> Option<RowMetrics> {
@@ -602,6 +612,7 @@ impl FenceViewState {
             ViewLayout::Details => RowMetrics::details(line_h),
             _ => RowMetrics::list(line_h),
         }
+        .with_icon_size(self.icon_size)
     }
 
     /// Details header column under a client-pixel point.
@@ -700,12 +711,7 @@ impl FenceViewState {
                     self.chrome.label_size(),
                 ));
                 let top = cell.y - self.scroll_y + metrics.header_h + (metrics.row_h - box_h) / 2.0;
-                (
-                    text_x - 4.0,
-                    top,
-                    cols.name_x + cols.name_w,
-                    top + metrics.row_h - 4.0,
-                )
+                (text_x - 4.0, top, cols.name_x + cols.name_w, top + box_h)
             }
         };
         let win_left = win.left + self.content_x;
@@ -936,6 +942,34 @@ impl FenceViewState {
             }
             c.contains(x, y)
         })
+    }
+
+    /// Is a client-pixel point on the icon of item `i` itself (the icons view), or in the middle
+    /// half of its row (列表, 详细信息)? The name and the room around the icon are not.
+    pub(super) fn on_item_icon(&self, i: usize, x_px: i32, y_px: i32) -> bool {
+        let scale = self.scale();
+        let (cw, _) = self.content_size_px();
+        let layout = self.layout(cw as f32 / scale);
+        let x = (x_px - self.content_x) as f32 / scale;
+        let y = (y_px - self.content_y) as f32 / scale - layout.fixed_top() + self.scroll_y;
+        let mut c = layout.cell(i);
+        if let Some(m) = self
+            .items
+            .get(i)
+            .and_then(|it| self.item_motion.get(&it.id))
+        {
+            let now = Instant::now();
+            (c.x, c.y) = (m.x.value_at(now), m.y.value_at(now));
+        }
+        match layout {
+            ItemLayout::Grid(_) => {
+                let m = self.grid_metrics();
+                let left = c.x + (c.w - m.icon) / 2.0;
+                let top = c.y + m.icon_top;
+                x >= left && x < left + m.icon && y >= top && y < top + m.icon
+            }
+            ItemLayout::Rows { .. } => y >= c.y + c.h / 4.0 && y < c.y + c.h * 0.75,
+        }
     }
 }
 

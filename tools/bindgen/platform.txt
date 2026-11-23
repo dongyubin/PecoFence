@@ -383,6 +383,27 @@
     PROCESS_MEMORY_COUNTERS
     QueryWorkingSet
 
+    // ---- 电脑状态 example, read by PecoFence itself (sysinfo.rs)
+    GetSystemTimes
+    GlobalMemoryStatusEx
+    MEMORYSTATUSEX
+    GetDiskFreeSpaceExW
+    SetThreadErrorMode
+    SEM_FAILCRITICALERRORS
+    GetAdaptersAddresses
+    IP_ADAPTER_ADDRESSES_LH
+    GAA_FLAG_INCLUDE_GATEWAYS
+    GAA_FLAG_SKIP_ANYCAST
+    GAA_FLAG_SKIP_MULTICAST
+    GAA_FLAG_SKIP_DNS_SERVER
+    GAA_FLAG_SKIP_FRIENDLY_NAME
+    AF_INET
+    SOCKADDR_IN
+    IfOperStatusUp
+    GetIfEntry2
+    MIB_IF_ROW2
+    ERROR_BUFFER_OVERFLOW
+
     // ---- CLI named pipe (pecofence-cli IPC)
     CreateNamedPipeW
     ConnectNamedPipe
@@ -1065,3 +1086,32 @@
     PROCESS_QUERY_LIMITED_INFORMATION
     RI_KEY_BREAK
     RIM_TYPEKEYBOARD
+
+    // ---- plugins: pf.clipboard (read, images, the clipboard event), pf.sys.battery
+    AddClipboardFormatListener
+    RemoveClipboardFormatListener
+    WM_CLIPBOARDUPDATE
+    GetClipboardData
+    IsClipboardFormatAvailable
+    GlobalSize
+    CF_DIB
+    CF_HDROP
+    BITMAPINFOHEADER
+    GetSystemPowerStatus
+    SYSTEM_POWER_STATUS
+    IWICBitmapEncoder
+    IWICBitmapFrameEncode
+    IWICStream
+    GUID_ContainerFormatPng
+    WICBitmapEncoderNoCache
+    MB_ICONASTERISK
+    // ---- plugins: pf.focus and pf.caret (MSAA: the caret object and the focused element)
+    AccessibleObjectFromWindow
+    IAccessible
+    OBJID_CARET
+    OBJID_CLIENT
+    CHILDID_SELF
+    VariantClear
+    VT_I4
+    VT_DISPATCH
+    IsHungAppWindow
