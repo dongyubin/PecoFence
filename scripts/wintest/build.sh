@@ -14,6 +14,13 @@ PROFILE=release; OUT=$REPO/target/wintest-bin
 # ~/.local/bin/cc on the dev box is not a compiler: host build scripts need gcc.
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/gcc CC_aarch64_unknown_linux_gnu=/usr/bin/gcc
 export XWIN_ACCEPT_LICENSE=1
+# An own cargo-xwin cache folder per checkout; the downloaded SDK stays shared. cargo-xwin recreates
+# the clang-cl link in its cache folder at every start, so two builds that start in the same moment
+# fail with "Failed to setup clang-cl symlink" when they share the folder.
+if [ -d "$HOME/.cache/cargo-xwin/xwin" ]; then
+  export XWIN_CACHE_DIR=$REPO/target/xwin-cache
+  mkdir -p "$XWIN_CACHE_DIR" && ln -sfn "$HOME/.cache/cargo-xwin/xwin" "$XWIN_CACHE_DIR/xwin"
+fi
 # The exe's icon and version resource, as on CI (tests/owner-notices.ps1 reads the file
 # description): llvm-rc stands in for the Windows SDK's rc.exe.
 [ -z "${PECOFENCE_RC:-}" ] && [ -x /usr/bin/llvm-rc ] && export PECOFENCE_RC=/usr/bin/llvm-rc
@@ -33,4 +40,9 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --manifest-path tools
 [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "test shell extension build failed" >&2; exit 1; }
 mkdir -p target/wintest-shellext
 cp target/shellext-fault/x86_64-pc-windows-msvc/release/pf_shellext_fault.dll target/wintest-shellext/ || exit 2
+# The old-style Open / Save dialogs of tests/dialog-jump-old.ps1 (the same --extra folder).
+cargo xwin build --release --target x86_64-pc-windows-msvc --manifest-path tools/old-dialog/Cargo.toml \
+  --target-dir target/old-dialog 2>&1 | grep -E '^error' | tail -5
+[ "${PIPESTATUS[0]}" -eq 0 ] || { echo "old-dialog test program build failed" >&2; exit 1; }
+cp target/old-dialog/x86_64-pc-windows-msvc/release/pf_old_dialog.exe target/wintest-shellext/ || exit 2
 echo "$PROFILE build in $OUT, pecofence.exe $(sha256sum "$OUT/pecofence.exe" | cut -c1-12)"

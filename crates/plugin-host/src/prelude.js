@@ -43,10 +43,10 @@
     caret: () => call("caret", []),
   };
   for (const [group, names] of Object.entries({
-    http: ["get", "post"],
+    http: ["get", "post", "save"],
     data: ["read", "write", "list", "remove"],
     clipboard: ["text", "files", "image", "setText", "setFiles", "setImage"],
-    sys: ["cpu", "memory", "drives", "ip", "network", "battery"],
+    sys: ["cpu", "memory", "drives", "ip", "network", "battery", "gpu"],
     folder: ["pick", "list", "read", "write", "writeBytes", "mkdir", "trash"],
     launch: ["pick", "add", "list", "remove", "open"],
     media: ["current", "control"],

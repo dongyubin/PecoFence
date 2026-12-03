@@ -72,6 +72,12 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+/// The thread a window belongs to (0 when the window is gone).
+pub fn window_thread(hwnd: HWND) -> u32 {
+    // SAFETY: plain FFI call.
+    unsafe { GetWindowThreadProcessId(hwnd, None) }
+}
+
 pub fn style(hwnd: HWND) -> u32 {
     // SAFETY: plain FFI call.
     unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 }
@@ -88,6 +94,20 @@ pub fn set_ex_style(hwnd: HWND, ex: u32) {
     unsafe {
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
     }
+}
+
+/// The window that owns `hwnd` (null for a window without an owner).
+pub fn owner_window(hwnd: HWND) -> HWND {
+    /// `GW_OWNER`.
+    const OWNER: u32 = 4;
+    // SAFETY: plain FFI call.
+    unsafe { GetWindow(hwnd, OWNER) }
+}
+
+/// Whether `hwnd` takes input (a window that a modal dialog of its program holds does not).
+pub fn is_enabled(hwnd: HWND) -> bool {
+    // SAFETY: plain FFI call.
+    unsafe { IsWindowEnabled(hwnd).as_bool() }
 }
 
 pub fn is_visible(hwnd: HWND) -> bool {
@@ -184,6 +204,46 @@ pub fn windows_of_class(class: &str) -> Vec<HWND> {
         prev = Some(next);
     }
     out
+}
+
+/// The rectangles of other programs' windows that lie above every window of `fences` in the
+/// z-order: visible, not minimised, not cloaked, not click-through. A window among them that
+/// covers a monitor hides the fences there, whichever window has the foreground. During a
+/// Peek, and while Windows shows the desktop, the fences are above the other windows and the
+/// list is empty.
+pub fn windows_above(fences: &[HWND]) -> Vec<RECT> {
+    let own = std::process::id();
+    top_level_windows()
+        .into_iter()
+        .take_while(|hwnd| !fences.contains(hwnd))
+        .filter(|&hwnd| {
+            is_visible(hwnd)
+                && !is_iconic(hwnd)
+                && !is_cloaked(hwnd)
+                && window_pid(hwnd) != own
+                && ex_style(hwnd) & WS_EX_TRANSPARENT as u32 == 0
+        })
+        .map(crate::window::window_rect)
+        .collect()
+}
+
+/// True when this process shows a dialog box (`#32770`) that another thread than the calling
+/// one made: a box Windows put up for an open that runs on a thread of its own (a shortcut
+/// whose target is gone, a program that cannot be found). Windows makes such a box on a
+/// thread of its choice, not always the one that asked.
+pub fn box_of_another_thread_shows() -> bool {
+    // SAFETY: plain FFI calls; a window handle that is gone by now answers no.
+    let (process, thread) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    top_level_windows().into_iter().any(|h| {
+        let mut pid = 0u32;
+        // SAFETY: as above; `pid` is a local out value.
+        let owner = unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        pid == process
+            && owner != thread
+            // SAFETY: as above.
+            && unsafe { IsWindowVisible(h).as_bool() }
+            && class_name(h) == "#32770"
+    })
 }
 
 /// Enumerates top-level windows in z-order (top to bottom).
@@ -552,6 +612,32 @@ pub fn describe_desktop_windows() -> String {
         }
     }
     out
+}
+
+/// Whether Explorer shows its wallpaper layer: a visible top-level `WorkerW` of the shell's
+/// process that does not hold the icon view. Windows 10 and Windows 11 up to 23H2 draw the
+/// wallpaper there once the icon view has left `Progman` for a `WorkerW` of its own.
+pub fn wallpaper_layer_shows() -> bool {
+    let explorer = window_pid(shell_window());
+    explorer != 0
+        && windows_of_class("WorkerW").into_iter().any(|hwnd| {
+            is_visible(hwnd)
+                && window_pid(hwnd) == explorer
+                && find_child(hwnd, "SHELLDLL_DefView").0.is_null()
+        })
+}
+
+/// Asks Explorer to show its wallpaper layer: message 0x052C to `Progman` with 0xD and 1, as
+/// live wallpaper players send it. Posted, so an Explorer that is busy does not hold the
+/// caller. False when there is no `Progman` or the message could not be posted.
+pub fn ask_for_wallpaper_layer() -> bool {
+    const SPLIT_OFF_WALLPAPER: u32 = 0x052C;
+    let progman = shell_window();
+    if progman.0.is_null() || class_name(progman) != "Progman" {
+        return false;
+    }
+    // SAFETY: plain FFI call on Explorer's window.
+    unsafe { PostMessageW(Some(progman), SPLIT_OFF_WALLPAPER, WPARAM(0xD), LPARAM(1)).as_bool() }
 }
 
 /// Whether `hwnd` is maximized.

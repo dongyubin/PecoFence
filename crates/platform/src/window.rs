@@ -387,6 +387,101 @@ pub fn post_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) {
     }
 }
 
+/// The owner handed to the shell for one open (`ShellExecuteEx`'s `hwnd`): a hidden window
+/// made for that open.
+///
+/// Windows hangs two things on the owner. A box it shows for the open (「快捷方式存在问题」 for
+/// a shortcut whose target is gone) is owned by it: without an owner the box stood in the
+/// taskbar as a window of its own, and owned by a fence it switches that fence off until it
+/// is closed. And the UAC prompt of a program that asks for administrator rights comes to the
+/// front only when the owner is the foreground window or belongs to it: with PecoFence's own
+/// hidden window as the owner the prompt waited minimized in the taskbar while a fence was in
+/// front (GitHub #284, 0.5.2 and 0.5.3).
+///
+/// So the hidden window belongs to the foreground window when that is a window of the calling
+/// thread (a fence, the Peek's dimmer), which stays in front. When it is not (a search row
+/// was opened: the Peek has ended and the window in front before it is back), the hidden
+/// window takes the foreground itself, which Windows allows the program the last key or click
+/// went to. Made on the UI thread and used on the thread that opens; dropped (on either
+/// thread) it asks the hidden window to close, which the UI thread's message loop then does.
+pub struct OpenOwner {
+    hwnd: isize,
+    hidden: bool,
+    /// The hidden window belongs to the foreground window.
+    of_front: bool,
+    /// The hidden window took the foreground.
+    took_front: bool,
+}
+
+impl OpenOwner {
+    /// `fallback`: the owner when the hidden window cannot be made; the hidden window is at
+    /// its place, so that a box Windows places by its owner comes up where it did with
+    /// `fallback` as the owner.
+    pub fn new(fallback: HWND) -> Self {
+        let class = to_wide("STATIC");
+        // SAFETY: plain FFI calls; the class name outlives them. The window is of a system
+        // class, whose window procedure destroys it on WM_CLOSE.
+        unsafe {
+            let front = GetForegroundWindow();
+            let of_front =
+                !front.0.is_null() && GetWindowThreadProcessId(front, None) == GetCurrentThreadId();
+            let mut at = RECT::default();
+            let _ = GetWindowRect(fallback, &mut at);
+            let hidden = CreateWindowExW(
+                WS_EX_TOOLWINDOW as u32,
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                at.left,
+                at.top,
+                at.right - at.left,
+                at.bottom - at.top,
+                of_front.then_some(front),
+                None,
+                None,
+                None,
+            );
+            if hidden.0.is_null() {
+                return Self {
+                    hwnd: fallback.0 as isize,
+                    hidden: false,
+                    of_front: false,
+                    took_front: false,
+                };
+            }
+            Self {
+                hwnd: hidden.0 as isize,
+                hidden: true,
+                of_front,
+                took_front: !of_front && SetForegroundWindow(hidden).as_bool(),
+            }
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut core::ffi::c_void)
+    }
+
+    /// For the log: the hidden window belongs to the foreground window.
+    pub fn of_front(&self) -> bool {
+        self.of_front
+    }
+
+    /// For the log: the hidden window took the foreground (the foreground window was not this
+    /// thread's). Both false: the UAC prompt of this open may wait in the taskbar.
+    pub fn took_front(&self) -> bool {
+        self.took_front
+    }
+}
+
+impl Drop for OpenOwner {
+    fn drop(&mut self) {
+        if self.hidden {
+            post_message(self.hwnd(), WM_CLOSE as u32, 0, 0);
+        }
+    }
+}
+
 /// Captures the mouse for `hwnd`.
 pub fn set_capture(hwnd: HWND) {
     // SAFETY: plain FFI call.
@@ -537,6 +632,21 @@ pub fn secondary_button_down_async() -> bool {
     key_down_async(vk as u32)
 }
 
+/// Was the secondary mouse button pressed since this was asked last, or is it down now?
+/// `GetAsyncKeyState` also tells of a press that began after the previous call (its lowest
+/// bit), so a press shorter than the time between two polls still counts. Another program
+/// that asks for the same button takes that bit away; the button being down is seen anyway.
+pub fn secondary_button_pressed_async() -> bool {
+    let vk = if crate::rawinput::buttons_swapped() {
+        VK_LBUTTON
+    } else {
+        VK_RBUTTON
+    };
+    // SAFETY: plain FFI call.
+    let state = unsafe { GetAsyncKeyState(vk) } as u16;
+    state & 0x8001 != 0
+}
+
 thread_local! {
     /// Where [`PressWatch`] posts the presses it sees, and with which message.
     static PRESS_TARGET: std::cell::Cell<(HWND, u32)> =
@@ -616,6 +726,20 @@ pub fn drag_threshold() -> (i32, i32) {
     }
 }
 
+/// Windows' "working in background" pointer (the arrow with the busy ring); not among the
+/// generated bindings.
+const IDC_APPSTARTING: PCWSTR = PCWSTR(32650 as _);
+
+/// Has Windows ask the window under the pointer for its cursor again (WM_SETCURSOR): what
+/// decides the cursor changed and the mouse did not move.
+pub fn refresh_cursor() {
+    let pt = cursor_pos();
+    // SAFETY: plain FFI call; the pointer stays where it is.
+    unsafe {
+        let _ = SetCursorPos(pt.x, pt.y);
+    }
+}
+
 /// Sets the cursor to a standard shape.
 pub fn set_standard_cursor(kind: StandardCursor) {
     let id = match kind {
@@ -624,6 +748,8 @@ pub fn set_standard_cursor(kind: StandardCursor) {
         StandardCursor::SizeWE => IDC_SIZEWE,
         StandardCursor::Hand => IDC_HAND,
         StandardCursor::IBeam => IDC_IBEAM,
+        StandardCursor::AppStarting => IDC_APPSTARTING,
+        StandardCursor::No => IDC_NO,
     };
     // SAFETY: loading a shared system cursor.
     unsafe {
@@ -649,6 +775,10 @@ pub enum StandardCursor {
     SizeWE,
     Hand,
     IBeam,
+    /// The arrow with the busy ring: something works in the background, clicks still count.
+    AppStarting,
+    /// The "not allowed" sign.
+    No,
 }
 
 /// Requests `WM_NCMOUSELEAVE` for `hwnd` (non-client hover tracking).
@@ -987,6 +1117,20 @@ pub unsafe fn windowpos_deny_zorder_change(lparam: isize) {
     }
 }
 
+/// Inside a `WM_WINDOWPOSCHANGED` handler: the window has another place or size, or was shown
+/// or hidden. False when it only went to another place among the windows.
+///
+/// # Safety
+/// `lparam` must be the `WINDOWPOS*` of a `WM_WINDOWPOSCHANGED` message being processed.
+pub unsafe fn windowpos_place_changed(lparam: isize) -> bool {
+    // SAFETY: caller guarantees a live WINDOWPOS.
+    let Some(pos) = (unsafe { (lparam as *const WINDOWPOS).as_ref() }) else {
+        return true;
+    };
+    let still = swp::NOMOVE | swp::NOSIZE;
+    pos.flags & still != still || pos.flags & (swp::SHOWWINDOW | swp::HIDEWINDOW) != 0
+}
+
 /// A pending pure move of a top-level window, in screen pixels.
 ///
 /// # Safety
@@ -1006,6 +1150,84 @@ pub unsafe fn windowpos_move_rect(lparam: isize, current: RECT) -> Option<RECT> 
         right: pos.x + current.right - current.left,
         bottom: pos.y + current.bottom - current.top,
     })
+}
+
+windows_core::link!("user32.dll" "system" fn GetMouseMovePointsEx(size: u32, point: *const MouseMovePoint, buffer: *mut MouseMovePoint, count: i32, resolution: u32) -> i32);
+
+/// Windows' MOUSEMOVEPOINT.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MouseMovePoint {
+    x: i32,
+    y: i32,
+    time: u32,
+    extra: usize,
+}
+
+/// The pointer's last reports up to its place `now`, newest first: the time of each
+/// (`GetTickCount` milliseconds) and where it was. Windows keeps 64 of them, for every
+/// program, and hands them out from a report it is given the place of. For a pointer that
+/// reports whole-screen places (a remote session, a tablet, injected input) the report often
+/// lies one pixel right of or below where the cursor is, since Windows rounds the two
+/// differently (84 of 120 places in a test), so the places around `now` are asked for too and
+/// the newest report among them leads. Also returns how far from `now` that report lies;
+/// empty when none is found.
+pub fn pointer_history(now: POINT) -> (Vec<(u32, POINT)>, (i32, i32)) {
+    let ticks = tick_count();
+    let mut best: Option<(u32, [MouseMovePoint; 64], usize, (i32, i32))> = None;
+    for dy in [0, 1, -1] {
+        for dx in [0, 1, -1] {
+            // Windows compares the low 16 bits, and gives places left of or above the main
+            // screen back as numbers over 32767.
+            let ask = MouseMovePoint {
+                x: (now.x + dx) & 0xFFFF,
+                y: (now.y + dy) & 0xFFFF,
+                ..Default::default()
+            };
+            let mut buf = [MouseMovePoint::default(); 64];
+            // SAFETY: in- and out-pointers to locals of the sizes given; 1 =
+            // GMMP_USE_DISPLAY_POINTS.
+            let n = unsafe {
+                GetMouseMovePointsEx(
+                    std::mem::size_of::<MouseMovePoint>() as u32,
+                    &ask,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    1,
+                )
+            };
+            if n <= 0 {
+                continue;
+            }
+            let age = ticks.wrapping_sub(buf[0].time);
+            if best.as_ref().is_none_or(|b| age < b.0) {
+                best = Some((age, buf, n as usize, (dx, dy)));
+            }
+        }
+    }
+    let Some((_, buf, n, beside)) = best else {
+        return (Vec::new(), (0, 0));
+    };
+    let signed = |v: i32| if v > 32767 { v - 65536 } else { v };
+    let reports = buf[..n]
+        .iter()
+        .map(|p| {
+            (
+                p.time,
+                POINT {
+                    x: signed(p.x),
+                    y: signed(p.y),
+                },
+            )
+        })
+        .collect();
+    (reports, beside)
+}
+
+/// The time the pointer's reports carry (`GetTickCount`), now.
+pub fn tick_count() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { GetTickCount64() as u32 }
 }
 
 /// Screen-space cursor position.
@@ -1042,12 +1264,44 @@ pub fn def_window_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> is
     unsafe { DefWindowProcW(hwnd, msg, WPARAM(wparam), LPARAM(lparam)).0 }
 }
 
+thread_local! {
+    static QUEUE_IDLE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `hook` runs on this thread each time [`run_message_loop`] finds its queue empty, before
+/// it waits for the next message. Must be cheap.
+pub fn set_queue_idle_hook(hook: impl Fn() + 'static) {
+    QUEUE_IDLE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Whether the message being handled came from [`run_message_loop`] itself, not from a loop
+/// that runs inside another message (a popup menu, a drag).
+pub fn outermost_message() -> bool {
+    MESSAGE_DEPTH.with(|d| d.get()) == 1
+}
+
 /// Runs the thread's message loop until `WM_QUIT`.
 pub fn run_message_loop() -> i32 {
+    /// `PeekMessageW`: take the message out of the queue.
+    const PM_REMOVE: u32 = 1;
     // SAFETY: standard message pump.
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // Nothing waits, the messages of low priority that Windows makes up included.
+                QUEUE_IDLE.with(|h| {
+                    if let Some(hook) = h.borrow().as_ref() {
+                        hook();
+                    }
+                });
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
+            } else if msg.message == WM_QUIT as u32 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1082,11 +1336,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         // Our code runs with exceptions masked, whatever a menu extension left (crate::fpu).
         crate::fpu::restore("window message");
+        // A row of the fence menu or the tray menu, drawn in Windows 11's look.
+        if let Some(result) = crate::menu_w11::owner_draw(msg, lparam.0) {
+            return LRESULT(result);
+        }
+        // The popup menu this window owns has drawn itself and waits for the user.
+        const WM_ENTERIDLE: u32 = 0x0121;
+        const MSGF_MENU: usize = 2;
+        if msg == WM_ENTERIDLE && wparam.0 == MSGF_MENU {
+            crate::tray::menu_idle();
+        }
         // A shell context menu being tracked on this thread gets first pick of menu messages.
         let forwarded = crate::shell_menu::forward_menu_message(msg, wparam.0, lparam.0);
         if forwarded.is_some() {
             // The menu's handlers ran: the loop of TrackPopupMenuEx may return to our code next.
             crate::fpu::restore("menu message");
+        }
+        // A letter that is no entry's access key in the open menu, and that Windows' part did
+        // not take either: one of our own entries may answer to it (`PopupMenu::key`).
+        const WM_MENUCHAR: u32 = 0x0120;
+        if msg == WM_MENUCHAR
+            && forwarded.is_none_or(|r| (r >> 16) & 0xFFFF == 0)
+            && let Some(result) = crate::tray::menu_char(wparam.0, lparam.0)
+        {
+            return LRESULT(result);
         }
         if let Some(result) = forwarded {
             return LRESULT(result);

@@ -67,12 +67,13 @@ impl App {
     pub(super) fn grid_steps(&self, id: FenceId, scale: f32) -> Option<GridSteps> {
         let shown = self.state.fence(self.state.active_tab_of(id))?;
         let metrics = GridSpec::of(&shown.view).metrics(self.ctx.chrome.label_line_h());
-        // A left tab column sits before the first icon column, and replaces the title row.
-        let rail = self.fences.get(&id).map_or(0.0, |w| w.tab_rail_dip());
-        let title_h = if rail > 0.0 {
-            0.0
-        } else {
-            (self.ctx.theme.borrow().title_height * scale).round()
+        // A left tab column sits before the first icon column, and replaces the title row; a
+        // fence with 「不显示」 has none either.
+        let window = self.fences.get(&id);
+        let rail = window.map_or(0.0, |w| w.tab_rail_dip());
+        let title_h = match window.and_then(|w| w.open_head_px()) {
+            Some(head) => head as f32,
+            None => (self.ctx.theme.borrow().title_height * scale).round(),
         };
         let cells = self.state.config.settings.snapping.size_to_cells;
         let line_h = self.ctx.chrome.label_line_h();
@@ -576,6 +577,28 @@ impl App {
             "first run: fences laid out in columns"
         );
         self.schedule_save();
+    }
+
+    /// The fence shows only a part of its icons and the rest scrolls: its height is what the
+    /// user gave it.
+    pub(super) fn fence_scrolls(&self, id: FenceId) -> bool {
+        let host = self.state.host_of(id);
+        let fit = self.fences.get(&host).and_then(|w| w.fit_report());
+        fit.is_some_and(|f| f.overflow)
+    }
+
+    /// After icon size, spacing or label lines changed the cells of a fence without auto
+    /// height: one that showed all its icons fits them again (`fit_height_to_content`). One
+    /// that scrolled before the change (`scrolled`, from `fence_scrolls`) keeps its height: it
+    /// was fitted as well, so a fence of 1140 px with 500 files grew to 3708 px (as far as its
+    /// screen went) at one line of names less, and stayed so with the line back (stress round
+    /// gpu-16).
+    pub(super) fn fit_height_after_cells(&mut self, id: FenceId, scrolled: bool) -> Option<i32> {
+        if scrolled {
+            tracing::info!(fence = %id, "cells changed in a fence that scrolls: its height stays");
+            return None;
+        }
+        self.fit_height_to_content(id)
     }
 
     /// Icon size, spacing or label lines changed on a fixed-height fence, or 适应内容大小: the

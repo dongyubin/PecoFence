@@ -699,7 +699,21 @@ impl App {
             first_cell = ?cells.first().map(|c| c.1),
             "free placement: icons dropped"
         );
-        self.state.set_desktop_cells(inbox, &cells);
+        // Its own icons moved by hand: the cells they stood in, for Ctrl+Z.
+        let before: Vec<(ItemId, [u16; 2])> = self
+            .state
+            .fence(inbox)
+            .filter(|_| own)
+            .map(|f| {
+                items
+                    .iter()
+                    .filter_map(|i| f.desktop_cells.get(i).map(|c| (*i, *c)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.state.set_desktop_cells(inbox, &cells) {
+            self.note_order_for_undo(inbox, Vec::new(), before);
+        }
         if own && let Some(w) = self.fences.get(&inbox) {
             w.note_hand_move(at);
         }
@@ -824,6 +838,9 @@ impl App {
         self.state
             .set_title_on_hover(host, on, row == TitleRow::Never);
         self.apply_fence_appearance(host);
+        // 「不显示」 takes the title row out of the open fence, and another choice puts it back:
+        // a fence with 自动高度 is that much shorter or taller.
+        self.apply_auto_height(host);
         self.schedule_save();
     }
 
@@ -838,10 +855,11 @@ impl App {
 
     /// Icon spacing in DIPs.
     pub(super) fn set_fence_spacing(&mut self, fence: FenceId, px: i32) {
+        let scrolled = self.fence_scrolls(fence);
         self.state.set_spacing(fence, px);
         self.show_grid(fence);
         self.apply_cell_snap(fence);
-        self.fit_height_to_content(fence);
+        self.fit_height_after_cells(fence, scrolled);
         self.apply_auto_height(fence);
         self.schedule_save();
     }
@@ -1291,6 +1309,7 @@ impl App {
                 self.schedule_save();
             }
             FenceProp::LabelLines(lines) => {
+                let scrolled = self.fence_scrolls(fence);
                 if let Some(f) = self.state.fence_mut(fence)
                     && f.view.label_lines != lines
                 {
@@ -1299,7 +1318,7 @@ impl App {
                 }
                 self.show_grid(fence);
                 self.apply_cell_snap(fence);
-                self.fit_height_to_content(fence);
+                self.fit_height_after_cells(fence, scrolled);
                 self.apply_auto_height(fence);
                 self.schedule_save();
             }
